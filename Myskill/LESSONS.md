@@ -848,3 +848,23 @@ delete past entries. New entries go at the bottom.
 - Change: added the "with-DTD vs without-DTD control pair" as the canonical XXE closure test, the
   "shape-invariant error proves nothing" rule, and the three-404-handlers reading discipline;
   full surface recorded in `SERVERSIDE-PASS-6.md` and the target profile
+
+## 2026-11-28 — a 5xx is a claim about your REQUEST until a positive control says otherwise
+
+- Trigger: an estate whose register declared "the unauthenticated estate is genuinely exhausted" carried
+  rows reading `500 / "Unable to process data"` for two operations. Both were POST-only. Both answered a
+  plain `GET` with that 500. Driven with their declared verb and a spec-shaped body, one returned real data
+  (3,173 B, and an id field that proved enumerable across four siblings) and the other was genuinely broken.
+  One endpoint, eight never-driven sub-resources, TWO corrected rows, and a fresh enumeration oracle — all
+  from reading the spec's VERB instead of scoring the status.
+- Old rule that was already there: "a 405/415 on GET is a SIGNATURE, not a negative — the endpoint takes a
+  body." That rule only fires when the route REFUSES visibly.
+- New rule: **a 500 never warns you.** It looks like a server fact, so it is trusted and the row is retired.
+  Before any 5xx is booked, quote the spec verb and run three arms: declared verb + `{}` (PASS), declared
+  verb + schema body (REAL), absent resource + same body (CONTROL must 404). A fault is only real when all
+  correct-shape bodies 5xx AND the absent resource still 404s.
+- Register consequence: an endpoint row must carry the VERB it was probed with, and a `(path, verb)` diff
+  against the spec FILES is a different hole from a path-keyed matrix. Path-keyed coverage can read
+  "exhausted" while whole method-surfaces were never driven.
+- Class: coverage / measurement hygiene (not a vuln class) → skill: `bug-bounty-methodology`
+  `references/api-surface-recon.md` §3c-bis, playbook `V-36`, ledger `§INTAKE-2026-11-28/13`.
