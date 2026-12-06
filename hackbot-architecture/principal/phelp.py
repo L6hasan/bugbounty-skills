@@ -206,12 +206,28 @@ def cmd_cov(tsv, out):
                "by_class": dict(by_class), "untested": len(untested),
                "untested_top": untested[:50],
                "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    # W123J key-preserving fix (judge-123, 2026-12-05): this deterministic refresh used to
+    # REPLACE coverage.json with the plain form, clobbering every rich key a mapper/lane
+    # had emitted earlier in the same cycle (6 consecutive wave-time clobbers, a 7th
+    # predicted at the wave-124 launch flip). Preserve unknown keys: only the plain key
+    # set above is refreshed; everything else rides through byte-preserved.
+    existing = {}
+    try:
+        loaded = json.load(open(out))
+        if isinstance(loaded, dict):
+            existing = loaded
+    except Exception:
+        existing = {}
+    merged = dict(existing)
+    merged.update(summary)
+    preserved = sorted(set(existing) - set(summary))
     os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = out + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(summary, f, indent=2)
+        json.dump(merged, f, indent=2)
     os.replace(tmp, out)
-    print(json.dumps({"total": total, "untested": len(untested)}))
+    print(json.dumps({"total": total, "untested": len(untested),
+                      "preserved_keys": preserved}))
 
 
 def cmd_assets(state_dir, out):

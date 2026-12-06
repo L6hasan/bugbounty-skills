@@ -27,7 +27,7 @@ export PATH="/root/.hermes/hermes-agent/.hermes/bin:/root/go/bin:/usr/local/bin:
 gct(){ local n; n=$(grep -c "$@" 2>/dev/null); printf '%s' "${n:-0}"; }
 
 
-TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,recon,hunt,chain,validate"; DRY=0
+TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,probes,recon,hunt,chain,validate"; DRY=0
 HOSTS_FILE=""; EXCL_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -59,6 +59,10 @@ EXCL_TXT="$STATE/exclusions.txt"
 [ -n "$EXCL_FILE" ] && [ -f "$EXCL_FILE" ] && cp -f "$EXCL_FILE" "$EXCL_TXT"
 SKILL_CORE="$HA/knowledge/SKILL-CORE.md"
 SKILL_INDEX="$HA/knowledge/SKILL-INDEX.md"
+# The curated Hermes skill. Until 2026-12-05 NOTHING in this harness referenced it, so the loop
+# reasoned from the 4KB SKILL-CORE.md only and never saw the per-class playbooks.
+VSKILL="/root/.hermes/skills/web/web-vulnerability-hunting"
+[ -d "$VSKILL" ] || VSKILL="$HA/skills/web-vulnerability-hunting"
 SUBCLASS="$LOOPD/subclass-checklist.md"
 [ -f "$SUBCLASS" ] || cp -f /root/state/recon/microkeeper/loop/subclass-checklist.md "$SUBCLASS" 2>/dev/null || true
 UA_B="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -76,6 +80,31 @@ Route: grep -n -i '<class>' $SKILL_INDEX   then   read_file(<ledger>, offset=<li
 Modular per-class files: $HA/knowledge/modular/<class>.md (+ <class>.index.md)
 
 $(cat "$SKILL_CORE" 2>/dev/null)
+
+CANONICAL PLAYBOOK — the curated skill IS on disk and you MUST use it (it was previously invisible
+to this loop, which is why RXSS/stored XSS never got found):
+  $VSKILL/SKILL.md                               <- entry point + Rule 0 / non-negotiables
+  $VSKILL/vulnerabilities/xss.md                 <- per-context payload tables + impact tiers
+  $VSKILL/references/advanced-recon.md          <- MASTER recon: stages R0-R8, box modes, file-class matrix, DONE gates
+  $VSKILL/references/testing-payloads.md         <- concrete request templates
+  $VSKILL/references/js-dom-sink-review.md       <- source->sink review for DOM XSS
+  $VSKILL/vulnerabilities/{sqli,ssrf,idor-bac,csrf,file-upload,graphql,oauth,rce,lfi}.md
+  $VSKILL/references/{waf-bypass,severity-escalation,false-positive-elimination,chaining}.md
+  $VSKILL/scripts/                               <- 18 deterministic helpers, callable directly
+For any class you touch: read the matching playbook file FIRST, then test. Do not quote the
+playbook back — use its payload tables to fill a real request.
+
+DETERMINISTIC RESULTS ALREADY ON DISK (do not re-discover, VERIFY and extend):
+  $LOOPD/probes/refl-*.json    <- reflect_probe.py verdicts (context + metachar survival)
+  $LOOPD/probes/stored.json    <- stored_probe.py verdicts (write->read-back as identity B)
+  $LOOPD/probes/candidates.tsv <- rows the probes flagged; each is already in $LEADS
+A probe verdict of CANDIDATE_XSS / CANDIDATE_ATTR_BREAKOUT / CANDIDATE_JS_STRING /
+STORED_CANDIDATE means a real payload path exists. Your job is to confirm execution and reach
+impact — not to re-run recon.
+
+TURN DISCIPLINE (hard rule): you have a small budget. Max 15 turns on retrieval, and NEVER end a
+pass with "measured negative" without (a) one executed request per candidate and (b) a negative
+control. A class you only read about is NOT tested.
 
 SUBCLASS CHECKLIST — a coarse class is NOT covered until each subclass has a verdict:
 $(cat "$SUBCLASS" 2>/dev/null)
@@ -126,6 +155,96 @@ run_stage(){ # run_stage <recon|hunt|chain|validate> <prompt-file> [turns]
 }
 
 phase_coverage(){ log "=== PHASE coverage ($SLUG) ==="; python3 "$HA/mk-coverage-generic.py" --slug "$SLUG" --next 15 ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} >>"$LOG" 2>&1; log "   rc=$?"; }
+
+# ---------------------------------------------------------------------------
+# PHASE probes (DETERMINISTIC — no LLM).
+# Added 2026-12-05 after an inspection found the loop had NO probe that ever sent a
+# canary to a parameter: every xss row was minted from a URL *path*, jsdeep.py only
+# harvested URLs, and grep for read-back/second-identity over the whole harness returned
+# nothing. So RXSS was 0/217 and stored XSS was structurally undiscoverable.
+# This phase runs the two verified primitives and writes machine verdicts. The agent
+# stages then reason over real results instead of guessing what to try.
+# ---------------------------------------------------------------------------
+phase_probes(){
+  log "=== PHASE probes (deterministic: reflection + stored) ==="
+  [ "$DRY" = 1 ] && { log "   (dry-run: skipping probes)"; return 0; }
+  local pdb="$LOOPD/probes"; mkdir -p "$pdb"
+  local n=0 cand=0
+
+  # 1. REFLECTION — every captured URL that already carries a query string.
+  if [ -s "$SURF/urls.txt" ]; then
+    local budget=$(( ${PROBE_MAX:-40} ))
+    while IFS= read -r u; do
+      [ "$budget" -le 0 ] && break
+      case "$u" in *\?*=*) ;; *) continue;; esac      # needs ?k=v
+      case "$u" in *js|*css|*png|*jpg|*svg|*woff*) continue;; esac
+      local key; key=$(printf '%s' "$u" | sed -E 's#^https?://##; s#[^a-zA-Z0-9]#_#g' | cut -c1-110)
+      timeout 180 python3 "$HA/reflect_probe.py" --url "$u" --delay "${PROBE_DELAY:-3}" \
+        --max-requests 60 --out "$pdb/refl-$key.json" >>"$LOG" 2>&1
+      local v; v=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if str(r.get('verdict','')).startswith('CANDIDATE')))" "$pdb/refl-$key.json" 2>/dev/null || echo 0)
+      n=$((n+1)); cand=$((cand+v))
+      [ "$v" -gt 0 ] && log "   REFLECTION CANDIDATE x$v -> $u"
+      # seed the matrix so the agent inherits the verdict instead of re-guessing
+      [ "$v" -gt 0 ] && printf '%s\t%s\t%s\t%s\n' "$TARGET" "$(printf '%s' "$u" | sed -E 's#^https?://[^/]+##; s#\?.*$##')" "GET" "xss" >> "$pdb/candidates.tsv"
+      budget=$((budget-1))
+      sleep "${PROBE_DELAY:-3}"
+    done < <(shuf -n "${PROBE_URL_LIMIT:-40}" "$SURF/urls.txt" 2>/dev/null || head -40 "$SURF/urls.txt")
+  fi
+
+  # 2. STORED — only if the operator left a recipe (needs auth + write sign-off).
+  local rec="$STATE/probe-recipe.json"
+  if [ -f "$rec" ]; then
+    if [ -f "$STATE/.probe-write-authorised" ]; then
+      timeout 300 python3 "$HA/stored_probe.py" --recipe "$rec" --authorised \
+        --delay "${PROBE_DELAY:-3}" --out "$pdb/stored.json" >>"$LOG" 2>&1
+      local sv; sv=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d['results'] if r['verdict']=='STORED_CANDIDATE'))" "$pdb/stored.json" 2>/dev/null || echo 0)
+      cand=$((cand+sv))
+      [ "$sv" -gt 0 ] && log "   STORED CANDIDATE x$sv"
+    else
+      log "   stored recipe present but no $STATE/.probe-write-authorised marker — skipping write path"
+    fi
+  fi
+
+  # 3. DOM source->sink triage over the jsdeep JS corpus (no network; pure analysis).
+  #    jsdeep.py only harvested URLs — it had no source->sink reasoning, so DOM XSS was
+  #    keyword-grep. Every pair emitted here is a VERIFY lead, not a finding.
+  local JSD="$STATE/evidence/jsdeep"
+  if [ -d "$JSD" ] && ls "$JSD"/*.js >/dev/null 2>&1; then
+    timeout 300 python3 "$HA/dom_sink_scan.py" --js-dir "$JSD" --out "$pdb/domsinks.json" >>"$LOG" 2>&1
+    local live tainted
+    live=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r['verdict']=='CONCAT_LIVE_PAIR'))" "$pdb/domsinks.json" 2>/dev/null || echo 0)
+    tainted=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r['verdict']=='TAINTED_SINK_PAIR'))" "$pdb/domsinks.json" 2>/dev/null || echo 0)
+    log "   DOM pairs: ${live} concat-live / ${tainted} tainted (browser-verify before any claim)"
+    # seed the live ones as leads — they are the DOM-XSS hunt queue
+    python3 - "$pdb/domsinks.json" "$LEADS" <<'PY' >>"$LOG" 2>&1 || true
+import json, sys, datetime
+pairs = json.load(open(sys.argv[1]))
+for r in pairs:
+    if r["verdict"] in ("CONCAT_LIVE_PAIR", "TAINTED_SINK_PAIR"):
+        line = {"ts": datetime.datetime.now().isoformat(),
+                "asset": r["file"], "endpoint": r["snippet"][:110],
+                "class": "dom_xss",
+                "hypothesis": f"{r['sink']} reachable from {','.join(r['sources'])} in {r['file']}:{r['line']} — verify in browser",
+                "next_test": "browser PoC: set the source, observe the sink node",
+                "status": "open", "source": "dom_sink_scan"}
+        open(sys.argv[2], "a").write(json.dumps(line) + "\n")
+PY
+    [ "$live" -gt 0 ] && log "   seeded $live DOM concat-live pair(s) into $LEADS"
+  fi
+
+  log "   probes: $n reflection URL(s) tested, $cand candidate(s)"
+  printf '{"ts":"%s","urls":%d,"candidates":%d}\n' "$(date -Is)" "$n" "$cand" >> "$LOOPD/probe-history.jsonl"
+  # Surface candidates to the agent stages as LEADS they must reproduce, not re-discover.
+  if [ -s "$pdb/candidates.tsv" ]; then
+    while IFS=$'\t' read -r tgt ep mth cls; do
+      printf '{"ts":"%s","asset":"%s","endpoint":"%s","class":"%s","hypothesis":"deterministic probe returned a CANDIDATE; reproduce and confirm impact","next_test":"reflect_probe.py --payload","status":"open","source":"probe"}\n' \
+        "$(date -Is)" "$tgt" "$ep" "$cls" >> "$LEADS"
+    done < "$pdb/candidates.tsv"
+    log "   seeded $(wc -l < "$pdb/candidates.tsv") probe candidate(s) into $LEADS"
+  fi
+  return 0
+}
+
 phase_surface(){
   log "=== PHASE surface-sweep ($TARGET) ==="
   if [ "$DRY" = 1 ]; then log "   (dry-run: skipping network sweep)"; return 0; fi
@@ -171,10 +290,14 @@ phase_hunt(){
   log "=== PHASE hunt (hermes) ==="
   local p; p="$(common_rules)
 You are the HUNT stage. Read $LOOPD/next-cells.txt (untested cells, most promising first) and the open
-leads in $LEADS. Work from the TOP of next-cells. For EVERY cell you test, update its row in $COV
-IN PLACE (status -> TESTED_NO_ISSUE|CANDIDATE|BLOCKED + evidence_path + reason). A row you did not
-change was not tested. Attack the top 3 cells for real, read-only, and work the SUBCLASS checklist —
+leads in $LEADS. PROBE CANDIDATES COME FIRST: every lead with source=probe (reflect_probe /
+stored_probe / dom_sink_scan output in $LOOPD/probes/) is a machine-flagged candidate — reproduce it
+and confirm impact BEFORE touching any generic cell. Generic cells only fill the remaining budget.
+For EVERY cell you test, update its row in $COV IN PLACE (status -> TESTED_NO_ISSUE|CANDIDATE|BLOCKED +
+evidence_path + reason). A row you did not change was not tested. Work the SUBCLASS checklist —
 a coarse class is not covered until every subclass has a verdict.
+EVIDENCE RULE (hard): a TESTED_NO_ISSUE closure must cite ONE executed request (method+URL+what came
+back). 'I read the code / it looked safe / WAF 403' is BLOCKED or UNPROVEN, never a negative.
 Append results to $CHAINS {ts,lead,request,response,control,observation,subclass,status}.
 
 $(routing_block)"
@@ -212,8 +335,39 @@ $(routing_block)"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
   run_stage validate "$LOOPD/prompt-validate.txt" 60 || log "   (validate non-zero)"
 
+  # MECHANICAL GATE (2026-12-05): the same model used to hunt and grade its own records.
+  # validate_gate.py refuses any validation JSON lacking required fields, an executed request
+  # for xss/injection claims, or a stated negative control on high/critical severity.
+  # A refused record is DOWNGRADED to a lead — it never reaches the notify gate as-is.
+  if ls "$LOOPD"/validations/*.json >/dev/null 2>&1; then
+    if ! python3 "$HA/validate_gate.py" "$LOOPD"/validations/*.json >>"$LOG" 2>&1; then
+      log "   GATE: some validation records refused (missing evidence/control) — see log"
+      for f in "$LOOPD"/validations/*.json; do
+        python3 - "$f" <<'PY' >>"$LOG" 2>&1 || true
+import json, sys, os
+f = sys.argv[1]
+try: d = json.load(open(f))
+except Exception: raise SystemExit
+problems = os.popen(f"python3 /root/hackbot-architecture/validate_gate.py {f}").read()
+if "REFUSED" in problems:
+    d["gate"] = "REFUSED_SELF_GRADE"
+    json.dump(d, open(f, "w"), indent=1)
+    print(f"   downgraded {os.path.basename(f)} -> lead (gate refusal)")
+PY
+      done
+    else
+      log "   GATE: all validation records carry minimum evidence"
+    fi
+  fi
+
   for f in "$LOOPD"/validations/*.json; do
     [ -e "$f" ] || continue
+    gated=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('gate',''))" "$f" 2>/dev/null || echo "")
+    if [ "$gated" = "REFUSED_SELF_GRADE" ]; then
+      log "   $(basename "$f") gated -> held as lead (no notify)"
+      echo "{\"ts\":\"$(date -Is)\",\"file\":\"$f\",\"reason\":\"gate refusal: insufficient evidence\"}" >> "$HELD"
+      continue
+    fi
     sev=$(python3 -c "import json,sys;print(str(json.load(open(sys.argv[1])).get('severity','')).lower())" "$f" 2>/dev/null || echo "")
     id=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('id','?'))" "$f" 2>/dev/null || echo "?")
     case "$sev" in
@@ -243,6 +397,7 @@ for ph in "${WANT[@]}"; do
   case "$ph" in
     coverage) phase_coverage;;
     surface)  phase_surface;;
+    probes)   phase_probes;;
     recon)    phase_recon;;
     hunt)     phase_hunt;;
     chain)    phase_chain;;
