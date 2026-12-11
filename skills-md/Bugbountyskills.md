@@ -27859,3 +27859,214 @@ ERRATUM (same pass, append-only): the working request quoted in §17.1074 is `{"
 **Rule.** Every branch of an identity lookup must use the same canonical comparator and the same stored address; a byte-exact primary query does not protect you if a weaker fallback exists behind it.
 **Why it is a new general method.** The recorded Voorivex entry is a single-stage DB-vs-MTA local-part fold; here the flaw is a SECOND query on a SECOND identity table with a weaker comparator, and the Logto variant authenticates at login with no reset mail. `iexact`/`dotless`/both CVE ids 0/0.
 **Reproduced by us:** no - UNVERIFIED; GHSA/OSV/fix diff are authoritative, no instance driven.
+
+
+### §17.1078 - THE IDENTITY HASH IS COMPUTED IN THE APK: A SHARED HMAC SECRET SHIPPED IN THE CLIENT MINTS A VALID `user_hash` FOR ANY `user_id`, AND "IDENTITY VERIFICATION" IS ENABLED
+
+**Source:** https://medium.com/@a0xtrojan/my-first-critical-bug-bypassing-intercom-identity-verification-via-hardcoded-hmac-key-on-android-c52050503cf4 (published 2026-12-08; read 2026-12-10). Full entry at INTAKE-2026-12-10/01.
+**Also known as:** client-side identity verification; `setUserHash` forgery; HMAC secret in APK.
+**Mechanism.** Intercom's Identity Verification is `user_hash = HMAC-SHA256(secret, user_id)`, documented to be computed on the server. The Android build computed it client-side: `Mac.getInstance("HmacSHA256")`, `new SecretKeySpec("[REDACTED_HMAC_SECRET]")`, `client.setUserHash(computedUserHash)`, `loginIdentifiedUser(...)`; the workspace id and SDK key were in the same binary. Anyone who can download the APK extracts the secret and computes a valid hash for any `user_id`, then identifies as that user through the SDK flow (raw web/ping can 403 on untrusted origin). Existing passwords/MFA are irrelevant — the hash IS the identity assertion.
+**Detection signal.** `HmacSHA256`/`HMAC` in app code feeding `setUserHash`/`setIdentity`; workspace/SDK keys in `strings.xml`/assets; vendor docs saying "compute on your backend" while the binary does it; an IDV-protected workspace whose hash-less boot errors with `Missing user_hash`.
+**Impact.** Impersonate any user in the support messenger: read their conversation history, reply as them, act on their tickets. Preconditions: downloadable app + victim `user_id`.
+**Transferable test.** `apktool`/`jadx` the app and grep `HmacSHA256|user_hash|setUserHash|intercom_user_jwt|loginIdentifiedUser`; if the HMAC is client-side, compute it for a canary id you own and confirm the messenger binds to that identity. Never use a real customer id.
+**Rule.** Identity verification is only as strong as the secret's location: if the HMAC is computed in the client, the client can mint any identity.
+**Why it is a new general method.** The recorded Intercom entry is IDV-*absent* (boot with an email, no hash); this is IDV-*enabled* and forgeable because the secret ships. `user_hash` hits are that entry's negative control. New slot.
+**Reproduced by us:** no - UNVERIFIED; article only, no APK decompiled.
+
+### §17.1079 - AN IDENTIFY-ONLY SESSION ACCEPTS AUTHENTICATOR ENROLLMENT: REGISTER YOUR PASSKEY AFTER THE USERNAME AND BEFORE THE PASSWORD, THEN LOG IN AS THE VICTIM
+
+**Source:** https://github.com/zitadel/zitadel/security/advisories/GHSA-45f2-5q3r-xgg6 (Critical, published 2026-12-09T19:50:49Z; read 2026-12-10). Full entry at INTAKE-2026-12-10/02.
+**Also known as:** pre-auth passkey enrollment; enrollment bound to the wrong session state; login-name ATO.
+**Mechanism.** ZITADEL Login V1/V2 accepted passkey/authenticator enrollment "on an identify-only login session/request—after the username was submitted, but before any password or other primary factor was verified." An attacker who knows only a login name starts the flow, registers their own passkey on that half-authenticated session, and completes login with it. Existing passwords and second factors do not block the additional authenticator.
+**Detection signal.** A login UI that offers "set up passkey"/"add authenticator" before the password prompt; an enrollment/attestation endpoint accepting the same auth request/session token as the identify step; an auth request carrying a user id but consumed without a `passwordVerified`/`mfaVerified` gate; legacy login paths.
+**Impact.** Account takeover from a login name alone, without password, MFA or victim interaction; the account's downstream OIDC/SAML apps come with it.
+**Transferable test.** With a canary account: start login, submit username, call the passkey registration endpoint BEFORE the password; if a credential is stored, log in with it and see whose session you land in. Repeat on every login version exposed.
+**Rule.** Authenticator enrollment is a privileged write — bind it to a VERIFIED primary factor, never to the username step.
+**Why it is a new general method.** Recorded ZITADEL entries forge a server-trusted proof (hash cookie / session reference) and then use the first-credential flow; here there is no proof to forge — the legitimate identify step is the authorization and the write lands on an already-credentialed account. `identify-only`/`GHSA-45f2` 0/0. New slot.
+**Reproduced by us:** no - UNVERIFIED; advisory only, no ZITADEL instance.
+
+### §17.1080 - FORGED `IDPConfigID` + `ExternalUserID` ON THE "EXTERNAL ACCOUNT NOT FOUND" FORM PRE-CREATES THE VICTIM'S FEDERATED ACCOUNT: THEIR FIRST "SIGN IN WITH …" LANDS IN IT
+
+**Source:** https://github.com/zitadel/zitadel/security/advisories/GHSA-738m-7888-jfv8 (Critical, published 2026-12-09T19:50:36Z; read 2026-12-10). Full entry at INTAKE-2026-12-10/03.
+**Also known as:** federated pre-hijacking; forged IdP callback; registration-form identity trust.
+**Mechanism.** ZITADEL Login V1, with an external IdP that allows MANUAL account creation, accepted identity fields (`IDPConfigID` + `ExternalUserID`) from the "external account not found" registration form body without a completed IdP callback. An attacker creates an account bound to a victim's public external id (e.g. GitHub numeric id), keeping their own email/password as recovery; the victim's later genuine SSO login logs into that pre-created account. Automatic creation is not affected; the fix requires `authReq.LinkingUsers` from a completed callback.
+**Detection signal.** "Sign in with <IdP>" leading to a registration form before a callback completes; form fields carrying the IdP binding (`IDPConfigID`, `ExternalUserID`, `provider_id`, `sub`); manual-creation enabled on the IdP; "account not found" state whose next POST creates the user.
+**Impact.** Pre-hijack of a future account: the victim's SSO session lands in an attacker-recoverable account — ATO timelocked to the victim's first login.
+**Transferable test.** Two accounts you own + an IdP you control: submit the "not found" form with the second identity WITHOUT completing the callback; if an account is created, do the real IdP login and see which account it binds. Check the pre-created account's recovery after the legitimate login.
+**Rule.** Never bind an external identity to an account before that IdP has proven the identity; the "not found" step is where the binding is client-controlled.
+**Why it is a new general method.** `pre-hijack` entries cover the classic email-first registration and identity re-keying; this one pre-creates via the FEDERATED path by forging callback fields, before any IdP auth. `ExternalUserID`/`LinkingUsers` 0/0. New slot.
+**Reproduced by us:** no - UNVERIFIED; advisory only.
+
+### §17.1081 - VALIDATE THE IDENTITY JWT, TRUST THE ROLES HEADER: A LOW-PRIVILEGE TOKEN PLUS `roles: ROLE_ADMINISTRATOR` IS ADMIN
+
+**Source:** https://github.com/geoserver/geoserver/security/advisories/GHSA-vv34-hm2r-7h59 (High, published 2026-12-09T22:48:08Z; read 2026-12-10). Full entry at INTAKE-2026-12-10/04.
+**Also known as:** split identity/roles headers; unvalidated groups header; trusted-proxy header confusion.
+**Mechanism.** GeoServer's JWT Headers module, "when configured with separate user identity and roles headers," validated the identity JWT (signature, expiry, audience) but took the roles header verbatim. A legitimate low-privilege JWT plus a forged roles header naming `ROLE_ADMINISTRATOR` yields GeoServer administrator. Requires a proxy that does not strip/overwrite the roles header; the default config is not affected.
+**Detection signal.** A header-auth filter with two sources (`X-User`/`X-Roles`, `X-Auth-Request-User`/`X-Auth-Request-Groups`, JSON roles header); identity signed, roles plain; a proxy injecting groups from an IdP.
+**Impact.** Vertical privesc to server admin from any ordinary account — stores, styles, security config.
+**Transferable test.** Send your lowest-privilege identity token plus `ROLE_ADMINISTRATOR` in every plausible roles header; call one admin-only REST route; remove the header to confirm the differential.
+**Rule.** Identity and authorization must come from the same verified artifact — an unsigned roles header is an attacker claim.
+**Why it is a new general method.** Recorded privesc is role injection in body/IDOR/delegated-admin; no entry covers a split where one header is validated and the other trusted. `ROLE_ADMINISTRATOR`/`GHSA-vv34` 0/0. New slot.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1082 - DECLARE THE INLINE FILE AS `image/tiff`, SEND A VRT: CONTENT-SNIFFING HANDS IT TO NATIVE GDAL, WHICH RESOLVES `/vsicurl/` AND LOCAL SOURCES — UNAUTH SSRF + FILE READ
+
+**Source:** https://github.com/geoserver/geoserver/security/advisories/GHSA-5v3x-f56f-2xm8 (High, published 2026-12-09T22:50:01Z; read 2026-12-10). Full entry at INTAKE-2026-12-10/05.
+**Also known as:** GDAL VRT SSRF; format-autodetection parser sink; inline input bypasses URL checks.
+**Mechanism.** WPS's GeoTIFF decoder wrote inline input to a temp file and "offered it to every registered raster format to find a reader"; with native GDAL installed, a VRT document declared as `image/tiff` was opened by content detection. GDAL resolves VRT source references at open time — `/vsicurl/` URLs and local paths — so one anonymous WPS Execute makes outbound requests and reads local files. "Inline input contains no URL, so GeoServer URL checks are not applied."
+**Detection signal.** Anonymous `/wps`; GDAL/native libs installed; WPS processes taking inline complex data; any decoder that sniffs content type after writing a body to disk; `GDAL_SKIP` unset.
+**Impact.** Unauthenticated SSRF/internal scan and arbitrary file read as the service user.
+**Transferable test.** Submit an inline input declared `image/tiff` whose body is a VRT referencing your listener and one readable local path; watch the callback and the response. Control: the same body declared `text/plain` must fail.
+**Rule.** A content-sniffing decoder that OPENS the document turns every inline "image" into a parser sink — check what the object references, not what the request URL is.
+**Why it is a new general method.** Recorded SSRF entries are URL-parameter fetchers and redirect re-validation; recorded GeoServer entries are the WFS/HSQLDB chain. None covers references inside an auto-detected document. `vsicurl`/`GDAL`/`VRT` 0/0. New slot.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1083 - THE CLIENT'S `id` BECOMES THE STORAGE KEY, AND DELETE/REPLACE MATCH BY PREFIX: ONE SHORT ID DELETES OTHER USERS' FILES
+
+**Source:** https://github.com/directus/directus/security/advisories/GHSA-9v9p-pxh4-qxj9 (Medium, published 2026-12-09T22:20:00Z; read 2026-12-10). Full entry at INTAKE-2026-12-10/07.
+**Also known as:** prefix-delete; client-chosen storage key; path/integrity bug.
+**Mechanism.** In d9/Directus, create only auto-generates the `id` when none is supplied, and the storage key is `primaryKey + extension`. Delete and replace iterate `disk.list(<id>)` — a prefix match, case-insensitive and recursive on the local driver. A create-capable user supplies a short id that is a prefix of other objects' keys, deletes their own record, and every matching object is removed.
+**Detection signal.** File/media create accepting client `id`/`key`/`path`; keys built by concatenation; delete/replace implemented with a listing/prefix operation; local drivers comparing case-insensitively.
+**Impact.** A low-privilege uploader deletes or overwrites other users'/tenants' stored documents — integrity and availability, not just a hardening nit.
+**Transferable test.** On a lab: create a canary with a UUID, then create a second file whose id is a strict prefix of it and delete it; list — if the canary is gone, the operation is prefix-based. Control: full-UUID delete removes only itself.
+**Rule.** A client-chosen id is a path component — every operation that uses it must be exact-key, never prefix-based.
+**Why it is a new general method.** Recorded storage-key entry is a cross-tenant COPY via a raw key (§17.198); this is a prefix-expanding DELETE/REPLACE caused by a client-chosen id. `disk.list`/`storage-key prefix` 0/0. New slot.
+**Reproduced by us:** no - UNVERIFIED.
+
+
+
+## §17 additions — knowledge-intake 2026-12-10 (pass 22): 6 new general methods (§17.1084–§17.1089)
+
+### §17.1084 - A ROUTE THAT HOLDS THE RLS-BYPASSING KEY IS AN ADMIN ROUTE: BODY-SUPPLIED `user_id` REWRITES ANY TENANT'S EMAIL, AND THE RECOVERY FLOW DELIVERS THE SESSION
+
+**Source:** https://breachger.com/blog/three-ways-rls-still-broke-email-rewrite-writable-columns-rpcs (Breachger Research, 2026-12-05; read 2026-12-10). Full entry at INTAKE-2026-12-10/08.
+**Also known as:** service-role route trusts body identity; BaaS admin-client IDOR; onboarding email rewrite.
+**Mechanism.** A Next.js onboarding route (`POST /api/auth/setup`) used Supabase's `service_role` client — which bypasses RLS entirely — to run `UPDATE users SET email = body.email WHERE id = body.user_id` with no session check. One unauthenticated POST with a tenant UUID and the attacker's email returned `{"success":true}`; a PostgREST re-read with the victim's JWT confirmed the row changed. `POST /auth/v1/recover` with the new address mailed the attacker a recovery link whose `/auth/v1/verify` returned `303` carrying `#access_token` in the fragment — a real session, plus owner lockout.
+**Detection signal.** A Next.js/Supabase bundle (project URL + anon key); `/api/auth/setup`, `/api/onboarding`, `/api/profile` accepting `user_id`/`email` in the body; a 200 with no cookie and no Authorization; the `service_role` key in server env. Same shape in Firebase Admin SDK routes writing a body `uid`.
+**Impact.** Unauthenticated ATO of any tenant whose UUID is known (share link, log, webhook) — no password, no MFA, no victim interaction, and the owner is locked out of recovery.
+**Transferable test.** Send every bundle-derived `/api/*` route `{"user_id":"<second account>","email":"you@inbox"}` with no session; if 200, re-read the row via PostgREST with that account's JWT; then run recovery to your inbox and follow the 303. Control: your own id and a random id must differ only in the target, not in the auth requirement.
+**Rule.** A route that holds an RLS-bypassing key is an admin route — if it accepts an identity from the body, the body is the admin.
+**Why it is a new general method.** Recorded BaaS entries are client-side rule gaps (Firestore read rules §17.214; the update-rule field bypass at §INTAKE-2026-12-01/01). Here the request is unauthenticated and a server-side privileged client bypasses every rule by design; the missing control is session binding in the route.
+**Reproduced by us:** no - UNVERIFIED; article only, no Supabase project touched.
+
+### §17.1085 - RLS RESTRICTS ROWS, NOT COLUMNS, AND `PUBLIC` EXECUTES YOUR `SECURITY DEFINER` RPCs: A FREE SIGNUP BECOMES MINTED CREDIT
+
+**Source:** https://breachger.com/blog/three-ways-rls-still-broke-email-rewrite-writable-columns-rpcs (2026-12-05; read 2026-12-10). Full entry at INTAKE-2026-12-10/09.
+**Also known as:** column-level grant gap; PostgREST PATCH to billing column; anon-executable RPC; sign inversion.
+**Mechanism.** `users` held profile fields and the live `credits_balance` in one table, with table-wide `UPDATE` granted to `authenticated` and no column grant or trigger. `GET /auth/v1/settings` showed `mailer_autoconfirm:true`, so a self-signup yielded an `authenticated` JWT with no email check; `PATCH /rest/v1/users?id=eq.<own uuid>` with `{"credits_balance":5000}` was honoured, and `GET /api/credits` plus two metered calls proved the balance was spendable (5000 → 4999 → 4994). Separately, `add_credits`/`deduct_credits`/`force_deduct_credits` were `SECURITY DEFINER`, executable by `PUBLIC`/`anon`, and trusted `p_user_id` from the body with no `auth.uid()`; with only the public `apikey`, `p_amount:0` returned any balance, `1000000` minted a million credits, and `p_amount:-1001` on `force_deduct_credits` credited instead of debited. Bad uuids returned `22P02` — typed params, so missing function-level authorization, not SQLi.
+**Detection signal.** `/rest/v1/<table>` answering your own JWT; `mailer_autoconfirm:true`; user rows carrying `credits`/`balance`/`plan`/`role`/`is_admin`; `/rest/v1/rpc/<name>` reachable with only `apikey`; `add_credits`/`deduct_credits`/`refund`/`grant_role`; `22P02` on a malformed uuid.
+**Impact.** Free metered capacity on a paid API, and unauthenticated balance disclosure/minting on any `p_user_id` — direct monetary loss at scale.
+**Transferable test.** (1) `GET /auth/v1/settings`; (2) self-signup; (3) PATCH your own row once per sensitive column and record 200 vs 403; (4) POST every `/rest/v1/rpc/*` with only `apikey` and `{"p_user_id":"<your second account>","p_amount":0}` — a returned balance is unauthenticated disclosure; then `-1` and a large positive against your own second account; (5) confirm the value is honoured by the product's own billing endpoint.
+**Rule.** Row-level policy is not column-level authorization, and a function's signature is not its access control — check the GRANT on the column and the EXECUTE on the function, not the policy on the table.
+**Why it is a new general method.** The Firestore entries are rules-language field checks; `ALTER DEFAULT PRIVILEGES`/`PUBLIC EXECUTE` is the SQL grant layer, and negative-amount sign inversion is not recorded. `RLS` word/`credits_balance` 0/0.
+**Reproduced by us:** no - UNVERIFIED; article only.
+
+### §17.1086 - THE CLIENT NAMES THE CALLBACK INSIDE `filters`, A BOGUS `form_name` SKIPS VALIDATION, AND `new $class()` RUNS IT: `get_rows` → `Api\Accounts::save` SETS ANY ADMIN'S PASSWORD
+
+**Source:** https://github.com/EGroupware/egroupware/security/advisories/GHSA-f73m-7563-jjf9 (Critical 9.9, 2026-11-20; read 2026-12-10). Full entry at INTAKE-2026-12-10/10.
+**Also known as:** reflection dispatch; grid callback override; Nextmatch get_rows; universal method-call primitive.
+**Mechanism.** `Nextmatch::ajax_get_rows` reads the legitimate `get_rows` callback from server-stored eTemplate content, then merges the raw client `filters` array over it. A `form_name` that does not resolve to a nextmatch widget skips filter validation, so a client-supplied `get_rows` wins; `call_get_rows` runs `new $class()` and invokes the method with the client array as first argument. The `api` namespace is exempt from the per-application rights check, so any authenticated user reaches it; pointing `get_rows` at `Api\Accounts::save` (no authz of its own) writes `account_pwd` for any `account_id`. Reproduction: one POST with the victim's `account_id` and a new password; the response echoes the new `{crypt}` hash; login as the admin succeeds and the old password fails.
+**Detection signal.** `menuaction=Class::method`, `exec_id`, `form_name`, `filters`, `get_rows`, `start`, `num_rows` in a JSON grid request; `new $class`/`Class.forName`/`getattr(module,name)`/`method_exists` on request data; rights-check exemptions for a shared `api` namespace; bogus widget names that change the validation path instead of erroring.
+**Impact.** Any authenticated ordinary user sets any account's password, including administrators — full ATO — plus arbitrary method invocation (`Api\Vfs::remove` for deletion) with one request and no CSRF token.
+**Transferable test.** Replay a legitimate `get_rows` request with a non-existent `form_name` and add a callback key inside the filter object; prove dispatch with a read method of a class you should not reach, then a write method on a canary account you own. Control: the legitimate `form_name` must ignore your callback.
+**Rule.** A data-grid endpoint that resolves a callback name from request data is a universal method-call primitive — enumerate the classes it can instantiate, and treat "validation is skipped when the widget name is unknown" as the bypass.
+**Why it is a new general method.** Recorded method-override entries change the HTTP verb; this changes the class and method that executes, and the client picks the validation path. `EGroupware`/`get_rows`/`Nextmatch` 0/0.
+**Reproduced by us:** no - UNVERIFIED; advisory only.
+
+### §17.1087 - WHEN ATTACKER-AUTHORED CODE RUNS ON THE PRIVILEGED ORIGIN, `origin` PROVES NOTHING: THE MAKER PORTAL'S `postMessage` TOKEN BROKER MINTS A SYSTEM-ADMIN DATAVERSE TOKEN FOR A LOW-PRIVILEGE "ENVIRONMENT MAKER"
+
+**Source:** https://medium.com/@saravanacybersec/from-zero-data-access-to-dataverse-god-why-the-power-apps-environment-maker-token-stealing-issue-48b2088ded0a (2026-12-10; read 2026-12-10). Full entry at INTAKE-2026-12-10/11.
+**Also known as:** same-origin token broker; origin-vs-source check; low-code authoring-role privesc.
+**Mechanism.** The Power Apps model-driven maker editor's bundle (`module/737.77671dbf.chunk.js`) has a `tokenRequestMessage` handler that mints an interactive Dataverse token for the requesting window. It checks `origin` but not `event.source` — visibly unlike a sibling handler in the same file, which does `e.source === this.options.getChildWindow()`. A low-privilege Environment Maker (zero Dataverse data access) uploads a web resource; it runs in the UCI origin, calls the handler from `window.parent` context (append a script to `window.parent.document`, or `window.parent.eval`), so `event.source` is the expected window and `origin` is trusted. The handler mints `Object(i.a)(e.props.orgUrl, '')` — a full-scoped token for the current user — and the resource posts it to the attacker. When an admin opens the app, the token is the admin's: role assignment, secure-field reads, plugin registration, audit-log edits via `/api/data/v9.2/`. MSRC first closed it as "Not a Vulnerability. Custom code is expected to be trusted."
+**Detection signal.** A low-code/portal product where a low-privilege maker/developer role can upload JS assets AND an admin opens a preview in the same origin; `postMessage` types like `tokenRequestMessage`/`getToken`/`accessToken`; handlers checking `event.origin` but not `event.source`; a token mint that takes an org/resource URL from the message or props; a sibling handler that DOES compare `event.source`.
+**Impact.** Environment Maker → tenant-wide Dataverse administrator: role assignment, secure fields, plugins, audit logs — a full tenant compromise from one admin click.
+**Transferable test.** Enumerate `message` listeners in the portal bundle and the credential-bearing message types; check each for `event.source`; build a canary web resource that posts the message from `window.parent` and reports any reply to your listener; control: the same message from a cross-origin window must be refused.
+**Rule.** When attacker-authored code runs on the privileged origin, `origin` proves nothing — the broker must also prove the sender window, and the durable fix is to stop brokering a long-lived bearer token to that origin.
+**Why it is a new general method.** Recorded postMessage entries are OAuth-code leaks to `window.opener` with `'*'` (§17.361) and desktop/Electron bridges; none records a portal that MINTS a privileged token on request, nor the low-privilege authoring role as the entry. `Power Apps`/`Dataverse`/`Environment Maker` 0/0.
+**Reproduced by us:** no - UNVERIFIED; author's article, vendor closed as won't-fix.
+
+### §17.1088 - A CREDENTIAL ISSUED BEFORE VERIFICATION AND NOT ROTATED AT VERIFICATION IS THE ATTACKER'S CREDENTIAL: REGISTER THE VICTIM'S EMAIL, KEEP THE API KEY, WAIT FOR THEM TO CONFIRM
+
+**Source:** https://github.com/vulnerability-lookup/vulnerability-lookup/security/advisories/GHSA-wjj2-r73c-qp65 (CVE-2026-145249, 2026-12-04; read 2026-12-10). Full entry at INTAKE-2026-12-10/12.
+**Also known as:** pre-confirmation API key; credential lifecycle across account states; confirmation without rotation.
+**Mechanism.** `POST /api/user/` self-registration returned the new account's API key in the response body. The key was rejected while the account was unconfirmed, but confirmation only flipped the flag: it did not rotate or revoke the key. An attacker registers a victim's email, keeps the key, and the moment the legitimate owner confirms via the emailed link the attacker's key begins authenticating — no password, no second factor. Files: `website/web/api/v1/user.py` (registration) and `website/models/user.py` (confirmation); fixed in 7.2.1.
+**Detection signal.** A self-registration response containing `api_key`/`token`/`secret`/`access_token` before verification; `unconfirmed`/`pending`/`email_verified=false` gating auth but not credential existence; a `/confirm`/`/verify`/`/activate` handler that updates a flag only; password/2FA set later on the same record.
+**Impact.** Account takeover from a confirmed victim account with no password and no 2FA, plus the victim's own trust in the confirmation mail.
+**Transferable test.** Register a canary address; capture any key; replay pre-confirmation (must fail); confirm via the link; replay the SAME key — if it now works, the credential survived. Repeat with confirmation from a different browser to exclude session binding.
+**Rule.** Every transition that grants an account its powers (confirm, approve, activate, accept-invite, upgrade) must rotate or revoke credentials issued before it.
+**Why it is a new general method.** Recorded pre-hijacks end with the attacker's password/recovery path on an account the victim later uses (§11.6/§17.497, §17.1080). This one never sets a password — the arm is a bearer issued at create and untouched by confirmation, a credential-lifecycle defect rather than an identity-binding one. `vulnerability-lookup` 0/0.
+**Reproduced by us:** no - UNVERIFIED; advisory only.
+
+### §17.1089 - A SANDBOX IS ONLY AS STRONG AS ITS WEAKEST REALM: BOUND HOST FUNCTIONS CARRY THE HOST REALM, THE ENGINE BUILDS THEIR COMPANIONS THERE, AND "REMOVED" GLOBALS WERE DELETED FROM THE WRAPPER — DEFAULT CONFIG ESCAPE TO HOST RCE
+
+**Source:** https://github.com/advisories/GHSA-7h2h-f5h3-mjg5 (@enclave-vm/core, Critical, 2026-12-09; read 2026-12-10). Full entry at INTAKE-2026-12-10/14.
+**Also known as:** realm leak; membrane bound functions; ineffective global removal; sloppy-mode `this`.
+**Mechanism.** In the default double-VM configuration at all four security levels, a script could obtain a host-realm function. The engine attributes a callable to the realm of its innermost target (looking through Proxy and bound-function layers) and creates companion objects in that realm — the resolving functions for an adopted `then` and the fallback prototype of `Reflect.construct`. The membrane proxied host functions and handed out methods as bound functions, so `then` on `callTool()` results, `globals` functions and methods on host values all ended in a host function; the engine then created host objects that never passed the membrane. Two more defects: the per-level removal of `Function`/`eval`/`globalThis`/`Proxy`/`Reflect` deleted names on the sandbox object passed to `vm.createContext` while intrinsics live on the realm's global (so they existed at every level), and the main function ran in sloppy mode where plain-call `this` is the realm global (static rules refused `this.x`, not `this`). From there the host `Function` constructor is reachable and compiles code in the host process.
+**Detection signal.** A sandbox advertising "levels" that remove `Function`/`eval`/`globalThis`/`Proxy`/`Reflect`; a membrane passing host callbacks/`globals`/promise `then` resolution into the sandbox; realm attribution code (`getPrototypeOf`/`instanceof`/`isProxy`); tests asserting `typeof Function === 'undefined'` on the sandbox object rather than inside the realm.
+**Impact.** Any model-written or untrusted script escapes to code execution in the host process with its privileges, at every security level.
+**Transferable test.** With an inert canary: read a method off a passed host function; probe `f.constructor`, `Object.getPrototypeOf(f).constructor`, `f.constructor('return typeof process')()`; check `(function(){return this})().constructor.constructor('return 1')()`; evaluate `typeof Function` INSIDE the realm; control: the patched build throws.
+**Rule.** Bound host functions carry host realm with them — check what the membrane hands out and where the engine creates objects on its behalf, and never trust a "removed" global that was deleted from the wrapper instead of the realm.
+**Why it is a new general method.** Recorded sandbox escapes cover vm2/isolated-vm constructor-chain breaks, prototype pollution and Node `--inspect`; none records this mechanism (realm attribution of bound functions + engine-created host objects + global deletion on the wrong object + sloppy-mode `this`). `Enclave`/`host realm` 0/0.
+**Reproduced by us:** no - UNVERIFIED; advisory only, no public PoC (private regression tests ATK-REALM-01..14).
+
+## §17 additions — knowledge-intake 2026-12-10 (pass 23): 5 new general methods (§17.1090–§17.1094)
+
+### §17.1090 - WHEN THE GUARD READS `$_REQUEST` AND THE SINK READS `$_GET`, ONE PARAMETER HAS TWO VALUES: SEND THE PROTECTED ACTION IN THE QUERY AND A GUARD-EXEMPT "WEBHOOK" ACTION IN THE BODY
+
+**Source:** https://hackerone.com/reports/4118800 (WordPress/WordCamp CampTix require-login bypass, 2026-12-10; read 2026-12-10). Full entry at INTAKE-2026-12-10/15.
+**Also known as:** request-source confusion; superglobal split; parser differential between guard and dispatcher.
+**Mechanism.** `require-login.php` (`block_unauthenticated_actions()`, `template_redirect` priority 7) reads `$_REQUEST['tix_action']` and returns early when it equals `payment_notify` with `tix_payment_token` set — a webhook exemption. CampTix's own `template_redirect()` reads `$_GET['tix_action']` and dispatches on it. PHP's `$_REQUEST` prefers POST over GET, so `GET /tickets/?tix_action=attendee_info` + body `tix_action=payment_notify&tix_payment_token=x` passes the gate (it looks like a webhook) and executes `attendee_info`, then `checkout`. Live: control returns `302` to login, the bypass returns `200` with `tix_checkout_form`. Requires `Content-Type: application/x-www-form-urlencoded`.
+**Detection signal.** An early guard and a later dispatcher reading the same parameter from different surfaces (`$_REQUEST` vs `$_GET`, `form` vs `args`, `body` vs `query`, `@RequestParam` vs body); a guard that `return`s on a machine-to-machine action name; guard exemptions keyed on the same name the router uses.
+**Impact.** Anonymous visitors complete the authenticated ticketing flow; every guard exemption for webhooks/cron/coupons becomes an attacker-selectable skip.
+**Transferable test.** Identify which surface the guard reads and which the handler reads; send the protected action in the handler's surface and a guard-exempt action in the guard's surface, in one request, with the correct `Content-Type`; control: same request without the body field must be blocked.
+**Rule.** A guard is only as strong as the parser it shares with the sink — one name, two surfaces, two values, and the attacker chooses both.
+**Why it is a new general method.** Recorded HPP entries duplicate a value within ONE surface; recorded "gate on field A, write on field B" entries use two different fields. Here one field is read twice by two components — `4118800`/`superglobal` 0/0.
+**Reproduced by us:** no - UNVERIFIED; report only (live non-mutating confirmation on two WordCamp sites, no ticket created).
+
+### §17.1091 - AN IDEMPOTENCY KEY BUILT FROM `time() . rand()` IS NOT AN IDEMPOTENCY KEY: FIRE THE REFUND N TIMES IN PARALLEL AND THE PSP RETURNS THE WHOLE CHARGE WHILE THE TICKETS STAY VALID
+
+**Source:** https://hackerone.com/reports/4127368 (WordPress CampTix partial-refund race, CVSS 5.3, 2026-12-10; read 2026-12-10). Full entry at INTAKE-2026-12-10/16.
+**Also known as:** check-call-write race; randomized anti-replay key; TOCTOU across a payment-gateway round trip.
+**Mechanism.** `form_refund_request()` loads attendees still `publish`, calls `payment_refund_partial()` (a network round trip), and only afterwards sets `post_status = 'refund'`. The Stripe addon mints `md5('tix-idempotency-token' . $payment_token . time() . rand(1,9999))` per call, so parallel requests are distinct refunds to Stripe; partial refunds accumulate until the charge is exhausted. 2 x $50 order, 2 parallel requests -> $100 refunded, 1 ticket still valid; 3 x $50 -> $150, 2 tickets valid. Sequential re-send is refused: "Can not refund the transaction at this time."
+**Detection signal.** check -> external call -> persist-state with no `pending`/`refunding` state and no lock; an idempotency key derived from `time()`, `rand()`, `uniqid()` or a fresh UUID; self-service money endpoints keyed by a reusable token rather than a session; a gateway that supports partial refunds.
+**Impact.** Full order value refunded while the tickets remain usable — direct monetary loss bounded only by the charge.
+**Transferable test.** Fire one legitimate request 5-20x in parallel with the same body and object id; then the same batch sequentially as control. Read how the vendor idempotency key is built — it must be stable per logical operation (order id + operation), not per HTTP request.
+**Rule.** Read how the key is built, not whether one is passed: a key that changes on every retry cannot collapse duplicates, and every check-call-write across a third-party round trip is a race window whose width the attacker can measure.
+**Why it is a new general method.** The recorded one-time-benefit entry has NO idempotency key; the ledger's heuristic "two 200s, same id = key working" misses this case because the two 200s carry DIFFERENT keys. `4127368`/`tix_refund`/`partial refund` 0/0.
+**Reproduced by us:** no - UNVERIFIED; reporter's local lab with a mock Stripe, live sites untouched.
+
+### §17.1092 - A FILESYSTEM POLICY THAT WRAPS FUNCTIONS IS A DENY-LIST OF WRITERS: `v8.setHeapSnapshotNearHeapLimit()` WRITES A SNAPSHOT OUTSIDE `--allow-fs-write` BECAUSE IT NEVER CALLS `fs`
+
+**Source:** https://hackerone.com/reports/3838598 (Node.js, CVE-2026-123873, Low, disclosed 2026-12-10) + https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (2026-12-09); read 2026-12-10. Full entry at INTAKE-2026-12-10/17.
+**Also known as:** out-of-band writer; policy at the API layer vs at the syscall boundary; sandbox escape by unwrapped producer.
+**Mechanism.** Node's permission model enforces `--allow-fs-read`/`--allow-fs-write` inside the `fs` entry points. A V8 diagnostics API that writes its own heap snapshot never enters them, so code under the permission model writes a file outside the granted directories (22.x/24.x/26.x).
+**Detection signal.** A product advertising a sandbox/directory allowlist while shipping profiling, heap snapshots, crash reports, trace files, caches or native addons; enforcement implemented by patching named functions; tests that assert the wrapper throws rather than attempting a write through every producer.
+**Impact.** Arbitrary file creation outside the sandbox with an attacker-chosen name — a chain primitive toward dropping code into a path the host later loads.
+**Transferable test.** Run the sandbox with a canary grant and invoke every file-producing API (diagnostics, profiler, reports, caches, module loaders, addons) with an output path outside it; control: the same write via the policed API must be refused. Prefer boundaries at the syscall layer (landlock/seccomp/openat2/chroot) over wrapped functions.
+**Rule.** Enumerate the writers before you trust the sandbox — every producer you did not wrap is an escape.
+**Why it is a new general method.** Recorded Node permission entries fool or fall through the CHECKED API (symlink canonicalisation, type coverage); the recorded Enclave entry leaks host objects. Here the wrapper is never called. `3838598`/`setHeapSnapshot`/`heap snapshot` 0/0.
+**Reproduced by us:** no - UNVERIFIED; two advisories, no PoC.
+
+### §17.1093 - CHECK AND SINK TAKE SEPARATE COPIES OF A CALLER-OWNED `Buffer`: REWRITE THE PATH BETWEEN THE COPIES AND THE PERMISSION CHECK APPROVES ONE FILE WHILE THE OPEN FOLLOWS ANOTHER
+
+**Source:** https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (CVE-2026-143946, medium, 2026-12-09; read 2026-12-10). Full entry at INTAKE-2026-12-10/18.
+**Also known as:** double-copy TOCTOU; mutable identifier race; check/use divergence inside one function.
+**Mechanism.** `ReadFileJob`/`WriteFileJob` copy the path twice from the same JavaScript value — the construction-time copy is what gets opened on the thread pool, while only the copy taken in `run()` is checked against the grants. When the path is a `Buffer`/`Uint8Array`, a pending `fs.read()` into that buffer rewrites it between the copies, so the check sees an allowed path and the open follows a disallowed one.
+**Detection signal.** A security-sensitive API accepting `Buffer`/`Uint8Array`/`ByteBuffer`/`byte[]`/`Array` where a string would do; a "fast path" job struct that stores the argument and re-reads it later; two `memcpy`s of the same input in one handler; a check on a different thread or tick than the use.
+**Impact.** Read and write outside the granted paths with no additional permission — permission-model escape.
+**Transferable test.** Pass the identifier as a mutable container, race it (pending read, worker, timer) and see whether the operation follows the original or rewritten bytes; control: the same bytes as an immutable string must hold. In source, check whether the authorization predicate and the syscall argument both derive from the SECOND copy.
+**Rule.** Authorize the same immutable bytes the operation consumes — if the checked value is a container the caller can still mutate, the check is racing the sink.
+**Why it is a new general method.** Recorded TOCTOU entries race state across round trips; the recorded type-coverage entry falls through on unhandled types. Here every type reaches the check, but the checked bytes are not the used bytes. `CVE-2026-143946`/`ReadFileJob` 0/0.
+**Reproduced by us:** no - UNVERIFIED; release note only.
+
+### §17.1094 - A SESSION TICKET IS A CACHED SECURITY VERDICT: A SESSION BORN WITHOUT (OR AFTER A FAILED) IDENTITY CHECK RESUMES AS `authorized`, AND THE RESUME PATH SKIPS THE CHECK THE FRESH HANDSHAKE RUNS
+
+**Source:** https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (CVE-2026-143942 high, -144276, -144277, -143947 medium; 2026-12-09; read 2026-12-10). Full entry at INTAKE-2026-12-10/19.
+**Also known as:** stale `authorized`; resumption bypassing pin/hostname checks; mTLS session cache crossing SNI policies.
+**Mechanism.** Four carriers, one method. (a) `onServerSocketSecure()` sets `authorized=true` for a valid client cert and never resets it when TLS 1.2 renegotiation presents an untrusted one — with `requestCert`, a `ca`, `rejectUnauthorized:false` and app-level identity checks, an attacker renegotiates into another identity. (b) A session established with `rejectUnauthorized:false` against a mismatched `servername` is bound to the CLAIMED name; passing it to `tls.connect` with verification on resumes it and `checkServerIdentity` never runs. (c) With an `https.Agent`, a per-request pin callback is skipped on a reused socket or resumed session. (d) With an external session cache, `loadSession()` hands the cached session to OpenSSL before the SNI context is chosen and the session carries no binding, so an mTLS identity from one hostname resumes on a hostname that does not trust its certificate.
+**Detection signal.** Renegotiation enabled on mTLS endpoints; application code reading `socket.authorized`/peer certificate per request rather than per handshake; pins implemented via `checkServerIdentity`/custom Agent; session caches keyed on servername/IP only; a connection pool shared across tenants, hosts or policies.
+**Impact.** Endpoint authentication defeated: accepted as `authorized` for an identity never proved, then read/impersonate — mTLS bypass and pinned-host MITM.
+**Transferable test.** Establish a session under the weak condition (verification off, or a first connection that failed the name check), then present it to a verifying connection and see whether the handshake completes without re-checking; on a server, renegotiate from a trusted to an untrusted certificate and read back `authorized`. Control: a fresh connection with the bad certificate must be refused.
+**Rule.** Any resume path — renegotiation, agent pool, external cache — that does not recompute the verdict, or whose key omits the trust policy, hands an old verdict to a new peer.
+**Why it is a new general method.** §17.691 is the reuse-key-tuple entry across pooled connections (fix: add the missing dimension to the key). Here the identity changes MID-connection and a boolean is never reset, or the resume path skips the check entirely, keyed on a name the peer asserted. `CVE-2026-143942`/`authorized: true`/`requestCert` 0/0.
+**Reproduced by us:** no - UNVERIFIED; release note only, four CVEs.
