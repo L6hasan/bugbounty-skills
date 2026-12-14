@@ -28387,3 +28387,275 @@ ERRATUM (same pass, append-only): the working request quoted in §17.1074 is `{"
 **Rule.** A validation that measures a probe, a copy, or an earlier encoding measures nothing — the guard must run on the exact program that executes.
 **Why it is a new general method.** Ledger ReDoS material is about backtracking TIME; this is compiler memory and pcode integrity, and the two atoms — numeric-token splitting via `(?#)` and "the guard measured a different object" — are new.
 **Reproduced by us:** no - UNVERIFIED; PoC is Rapid7's, nothing sent anywhere.
+
+
+## §17 additions — knowledge-intake 2026-12-13 (pass 29): 7 new general methods (§17.1121–§17.1127)
+
+### §17.1121 - THE PER-HOST TLS POLICY IS INSTALLED ONLY IF THE CONTEXT ALSO CARRIES A SERVER CERTIFICATE, AND ITS LOOKUP KEY CAN BE RE-SUPPLIED MID-CONNECTION: `ca`-ONLY, `ca: []` AND `crl`-ONLY SNI CONTEXTS ALL INHERIT THE DEFAULT CLIENT CA, AND A TLS 1.2 RENEGOTIATION CARRIES THE PERMITTED HOSTNAME'S AUTH TO THE PROTECTED ONE (Node.js CVE-2026-123867 / -143938 / -143940 / -123872)
+
+**Source:** https://nodejs.org/en/blog/vulnerability/november-2026-security-releases and https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (2026-11-11 / 2026-12-09; read 2026-12-13). Full entry at §INTAKE-2026-12-13/01.
+**Also known as:** SNI client-CA fail-open; `ca: []` inherit; CRL-only context skipped; renegotiation SNI swap.
+**Mechanism.** A listener gives each hostname its own client-cert policy via `server.addContext(host, opts)` / `SNICallback`. `CertCbDone` installs the SNI context's CA only when `setSniContext` succeeds, and `setSniContext` returns `false` for a context with no server certificate — so a CA-only context silently keeps the default CA. The first fix covered CA-only contexts but not `ca: []` (an empty list adds no CA, so the context is never marked as having its own trust store, and the default CA applies) and not CRL-only contexts (`{crl}` has neither cert nor own CA list, so `CertCbDone` skips it entirely and the CRL is never applied, under TLS 1.2 and 1.3). Separately, TLS 1.2 renegotiation lets a client that authenticated for a permitted hostname renegotiate under a different servername and carry the existing authentication to the protected host. In every variant the WRONG client is accepted (default-CA cert) and the RIGHT one (protected-CA cert) is rejected, with `requestCert` and `rejectUnauthorized` enabled.
+**Detection signal.** Multi-host TLS listener with per-host mTLS (`addContext`, `SNICallback`, per-vhost SSL_CTX); contexts that set only `ca`, only `crl`, or `ca: []` and carry no server certificate; TLS 1.2 enabled; application authorization keyed on `socket.servername`/`Host`.
+**Impact.** Cross-tenant mTLS authorization bypass — read (and where the host is an admin API, write) the protected host's resources with a certificate issued by the public/default CA.
+**Transferable test.** Get a cert from the broadest CA the listener trusts; connect with the protected host's SNI and request a protected-only resource. Then authenticate under a permitted SNI, renegotiate with the protected SNI and repeat on the same connection. Control: a protected-CA cert must succeed and the default-CA cert must fail on a patched build. Port the pattern to any per-vhost policy expressed as only PART of the policy object.
+**Rule.** A per-host policy that is installed only when an unrelated field is present is not a policy — every category that fails the precondition silently inherits the global default, and the lookup key (SNI) is asserted by the client.
+**Why it is a new general method.** §17.1094 records the resumption cache carrying a verdict; this is the policy object never being installed (certificate-gated), the empty-list-means-inherit atom, and the mutable lookup key — none recorded.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1122 - TWO DIFFERENT TRUST POLICIES SERIALIZE TO THE SAME POOL KEY: AN OMITTED `ca` APPENDS NOTHING WHILE `ca: []` APPENDS AN EMPTY STRING, SO A SESSION AUTHENTICATED UNDER THE DEFAULT TRUST STORE RESUMES FOR A REQUEST WHOSE POLICY TRUSTS NOTHING (Node.js `https.Agent` CVE-2026-123877)
+
+**Source:** https://nodejs.org/en/blog/vulnerability/november-2026-security-releases (2026-11-11; read 2026-12-13). Full entry at §INTAKE-2026-12-13/02.
+**Also known as:** option-stringification key collision; absent vs empty policy; cross-policy session reuse.
+**Mechanism.** `https.Agent.prototype.getName()` builds one key for both "no `ca` option" and "`ca: []`": the omitted value appends nothing, the empty array stringifies to an empty string. The policies differ — omitted uses the default trust store, `ca: []` replaces it with nothing. A TLS session authenticated under the broad default policy is therefore handed to a later request made with `ca: []`; TLS 1.3 resumption carries the earlier authentication forward, the second request reports `authorized === true`, and confidential data goes to a server the narrow policy would reject on a fresh connection.
+**Detection signal.** Pool/agent key builders that concatenate or stringify options (`join('')`, template keys, partial `JSON.stringify`); TLS/CA/pin/proxy options that can be absent, empty, or defaulted; a cache hit decided before a field-by-field policy comparison.
+**Impact.** Certificate-validation bypass on the client side: data transmitted to an endpoint the application's own policy forbids; with client certs, cross-policy identity reuse.
+**Transferable test.** In a lab, print the pool key for (a) no CA, (b) `ca: []`, (c) a custom CA — any equality between different policies is the bug; connect twice to one host (valid default-trust cert, then an endpoint the narrowed policy should refuse) and check whether the second connection resumes. Control: a new agent per policy must refuse.
+**Rule.** A cache key must encode the policy, not a stringification of it — absent-vs-empty, order, case and type differences that stringify the same hand one policy's authenticated session to another.
+**Why it is a new general method.** §17.691 is an OMITTED dimension; §17.1094 is a verdict carried by a session. Here the dimension is present but two different values alias during serialization, and the stricter policy is the one defeated.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1123 - DESTROYING THE SOCKET IS NOT DENYING THE REQUEST: THE PARSER IS ATTACHED BEFORE THE APPLICATION'S `secureConnection` LISTENER RUNS, SO A REQUEST IN THE SAME READ AS THE HANDSHAKE IS DISPATCHED TO THE HANDLER THE GATE JUST REFUSED (Node.js HTTPS/HTTP2 CVE-2026-144283)
+
+**Source:** https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (2026-12-09; read 2026-12-13). Full entry at §INTAKE-2026-12-13/03.
+**Also known as:** destroy-after-decision; same-read dispatch; pipelined request after socket destroy.
+**Mechanism.** The server's own `'secureConnection'` listener attaches the HTTP parser or HTTP/2 session before application listeners run; `socket.destroy()` only closes the native handle later. A request that arrives in the same read as the end of the handshake is parsed and delivered to the `'request'`/`'stream'` handler, body included. An application that refuses clients by calling `socket.destroy()` (mTLS gate with `rejectUnauthorized:false`, certificate-name check) therefore runs handlers for the clients it blocked; a request pipelined in the same read also runs after a handler destroys the socket.
+**Detection signal.** Refusal implemented as `socket.destroy()`/`req.destroy()`/connection close inside a handshake or connection callback; "drop" WAF actions; keep-alive/HTTP2; handlers with observable side effects (write, mail, webhook, fetch).
+**Impact.** Unauthorized execution of a request handler with its side effects; the HTTP response may be lost, so the effect must be read out-of-band.
+**Transferable test.** Send the TLS ClientHello and a request to a side-effecting endpoint in one TCP write, or pipeline request 1 (which triggers destroy) + request 2; read the callback/DNS/DB row, not the response. Control: the same peer in two flights must have no effect.
+**Rule.** A refusal implemented as a close is a race against the parser — if the bytes were in the same read, the handler runs.
+**Why it is a new general method.** Recorded smuggling material changes the framing of a forwarded request; here nothing is smuggled — the server's own refusal loses to its own dispatcher.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1124 - `net.isIP('[::1]')` IS 0: A BRACKETED IPv6 LITERAL IS CLASSIFIED AS A HOSTNAME, SO A CERTIFICATE WHOSE DNS SAN IS `[::1]` AUTHENTICATES THE IPv6 ENDPOINT AND THE CORRECT IP-SAN CERTIFICATE IS REFUSED (Node.js CVE-2026-143943)
+
+**Source:** https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (2026-12-09; read 2026-12-13). Full entry at §INTAKE-2026-12-13/04.
+**Also known as:** bracketed-literal classifier gap; DNS-SAN vs IP-SAN confusion; URL-parser canonical form.
+**Mechanism.** `tls.checkServerIdentity()` classifies a host as an IP with `net.isIP()`, but `[::1]` — the form `new URL().hostname` returns for an IPv6 literal — is not recognized, so it is matched against the certificate's DNS names instead of its IP SANs. A certificate with DNS SAN `[::1]` and no IP SAN is accepted; the correct IP-SAN certificate is refused. Incomplete fix of CVE-2026-106072.
+**Detection signal.** `isIP(host)` branching to choose SAN type; hosts from `new URL().hostname`, `Host`, config, or a redirect; bracketed literals, zone IDs, trailing dots, percent-encoding, userinfo; URL allow/deny filters using the same classifier.
+**Impact.** Impersonation of an internal IPv6 endpoint (read/modify the victim's traffic) with a certificate from a CA the client trusts; the same atom bypasses SSRF/allowlist filters that classify the bracketed form as a hostname.
+**Transferable test.** In a lab, serve TLS on `::1` with a cert whose DNS SAN is `[::1]`; connect via `https://[::1]:port/`. If the wrong cert is accepted and the right one refused, the verifier branched wrong. Repeat against URL filters with `http://[::1]/`, `http://[::ffff:127.0.0.1]/`, `http://127.0.0.1./`, `http://example.com@127.0.0.1/`.
+**Rule.** Verify identity against the same canonical form the connector dials — a URL-parser form the classifier does not recognize is both a certificate and an allowlist bypass.
+**Why it is a new general method.** The recorded IPv6 SSRF entries bypass a host allow/deny list by address semantics; this is certificate identity matching, and the atom is the classifier seeing a name where the connector uses an address.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1125 - THE POLICY OBJECT IS REBUILT FROM A WHITELIST OF FIELDS WHEN IT CROSSES A BOUNDARY: `net.Server`'s `blockList` IS NOT COPIED BY `worker.postMessage(..., [server])`, SO THE TRANSFERRED SERVER ACCEPTS EVERY PEER THE ORIGINAL REFUSED, SILENTLY (Node.js CVE-2026-143949)
+
+**Source:** https://nodejs.org/en/blog/vulnerability/december-2026-security-releases (2026-12-09; read 2026-12-13). Full entry at §INTAKE-2026-12-13/05.
+**Also known as:** blockList dropped on transfer; security field missing from the copy; fail-open clone.
+**Mechanism.** A `net.Server` with `blockList` rejects listed peers in `onconnection()` before a socket exists. `Server.prototype[kTransfer]` copies the other construction-time options but not the block list, so a server transferred with `worker.postMessage(..., [server])` is rebuilt without it: every connection — including explicitly blocked addresses — reaches the `connection` handler, with no error or warning.
+**Detection signal.** Security policy held on an object that supports transfer/clone/export/import/backup-restore/environment promotion; serializers that enumerate a field list; tests asserting the policy only on the source instance.
+**Impact.** Inbound authorization bypass — the blocked peer reaches whatever the list protected; the same shape (clone a tenant policy, restore a backup) can drop an IP allowlist, a 2FA requirement, or an API-key scope.
+**Transferable test.** Create a listener with a blocklist denying a second host, transfer it to a Worker, connect from the denied host. On any product: clone/export the strictest policy you can create, diff the clone field-by-field, and test one denied action against it.
+**Rule.** A policy that is not in the copy whitelist is a policy the clone does not have — assert enforcement after every boundary, not just on the source object.
+**Why it is a new general method.** Recorded tenant-clone entries are about missing TENANT isolation; recorded per-route gaps are route-specific. Here the serializer itself drops the security field, so both instances believe they are configured.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1126 - THE WRITE PATH KEEPS A POINTER TO MEMORY IT ALREADY RELEASED, AND THE PEER READS IT BACK: A ZERO-LENGTH TLS WRITE RE-ENTERS THE HTTP PARSER MID-BODY, AND A STREAM TORN DOWN MID-WRITE SENDS FREED RESPONSE BUFFERS — OTHER CONNECTIONS' DATA AND TLS PRIVATE KEYS (Node.js CVE-2026-123864 / -123866)
+
+**Source:** https://nodejs.org/en/blog/vulnerability/november-2026-security-releases (2026-11-11; read 2026-12-13). Full entry at §INTAKE-2026-12-13/06.
+**Also known as:** TLS zero-length write re-entrancy; teardown mid-write; cross-connection heap disclosure.
+**Mechanism.** (A) `TLSWrap::DoWrite()` calls `ClearOut()` when asked to write zero bytes; if the write is issued from JavaScript inside the parser's `on_body` callback, `ClearOut()` decrypts the next TLS record while the parser is mid-body, re-entering `llhttp_execute()` and causing a use-after-free/OOB read whose bytes are copied into the response for the request body. Requires a handler that calls `res.flushHeaders()` before the body ends and later `res.end()` with a non-empty chunk, plus an echo/store-body route; cleartext HTTP is unaffected. (B) A stream torn down while a write is backpressured (peer `RST_STREAM` or per-stream timeout) frees the response buffer but leaves a reference; freed or unrelated heap is written to the socket instead of the response.
+**Detection signal.** Streaming Node HTTPS/HTTP2 handlers (early `flushHeaders`, `res.end` from body callbacks, echo routes, `respondWithFile`/`respondWithFD`); client-controlled `RST_STREAM`; response bodies containing binary/high-entropy bytes the client did not send, especially after an abort.
+**Impact.** Cross-connection memory disclosure to an unauthenticated client — TLS private keys, other users' requests, other connections' response buffers — i.e. traffic decryption and impersonation; RCE-adjacent corruptibility.
+**Transferable test.** Send one chunked request to an echo/stream path, abort mid-response, and diff the received bytes against what you sent (PEM markers, other requests' headers). One clean capture, no looping — the defects are memory-safety bugs and repeated resets are an availability event.
+**Rule.** A write path that resumes after an abort or a zero-length write must prove it still owns the buffer; the client is the attacker and the leaked bytes arrive inside a normal response.
+**Why it is a new general method.** Recorded Heartbleed-class entries over-read on the READ path; the recorded HTTP/2 UAFs crash the process. Here the WRITE path after release/re-entry hands memory to the peer.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1127 - A READ IDOR IS A CREDENTIAL-DISCOVERY ORACLE: THE ADMIN'S CART — ONE ID BELOW YOURS — CARRIED THE INTERNAL PRICING ENDPOINT AND ITS STATIC `X-Internal-Key`, AND THAT KEY AUTHORIZED A SERVER-SIDE PRICE WRITE THAT MADE THE ORDER FREE (Skeler Labs "PixelShop", lab)
+
+**Source:** https://medium.com/@usman786faridi/skeler-labs-free-routers-via-idor-breaking-pixel-shops-checkout-3798a9fb645d (2026-12-13; lab walkthrough, not a program report; read same day). Full entry at §INTAKE-2026-12-13/07.
+**Also known as:** IDOR response mining; internal endpoint + static service key; price write.
+**Mechanism.** Sequential cart IDs with no ownership check let the tester read another user's cart; walking one ID below his own (`#1001`) returned the ADMIN's cart, whose serialized form carried `api/admin/prices` and `X-Internal-Key: mrchnt-sync-2026`. Replaying that key to the pricing endpoint with product ID 3 and price 0 changed the stored price server-side; checkout then completed at $0.00.
+**Detection signal.** Guessable object IDs; detail responses whose field set differs from your own (internal paths, `X-Internal-*` headers, cost/wholesale fields, flags); admin/staff objects adjacent to self-signup objects; write endpoints authenticating on a static header rather than a session.
+**Impact.** Monetary loss — arbitrary price modification on the storefront, repeatable per product; in other products the same pivot reaches admin write endpoints.
+**Transferable test.** Walk ±3 IDs from your own object, diff the field sets, and grep for `admin`, `internal`, `X-…-Key`, `api/`, cost fields; replay a discovered key only against the discovered endpoint and only on your own object, then verify the change survives a fresh checkout — on production, get sign-off first and restore the value.
+**Rule.** When an object read is unauthorized, read it as an administrator would — the fields you were not meant to see name the internal endpoints and the keys that authorize writes.
+**Why it is a new general method.** Recorded price manipulation tampers with the checkout request's parameters; recorded IDOR entries read/write user data. Here the read-IDOR RESPONSE is the credential-discovery step that unlocks the internal write.
+**Reproduced by us:** no - UNVERIFIED (lab machine; not reproduced).
+
+## §17 additions — knowledge-intake 2026-12-13 (pass 30): 7 new general methods (§17.1128–§17.1134)
+
+### §17.1128 - THE RESET MAIL GOES TO THE ADDRESS AS TYPED WHILE THE ACCOUNT IS FOUND BY THE COLLATION: ON AN ACCENT-INSENSITIVE DATABASE AN ACCENT-VARIANT EMAIL RECEIVES THE VICTIM'S PASSWORD-RESET OTP (better-auth CVE-2026-150674)
+
+**Source:** https://github.com/advisories/GHSA-h437-rmrq-g8w5 (CVE-2026-150674, Critical 9.1, published 2026-12-12; read 2026-12-13). Full entry at §INTAKE-2026-12-13/08.
+**Also known as:** diacritic identity collision; collation-based alternate name; OTP delivered to the request string.
+**Mechanism.** better-auth's emailOTP plugin resolves the account with a `WHERE email = ?` whose accent-insensitive collation folds `é` onto `e`, then mails the OTP to the string that arrived in the request. "Attackers controlling an accent-variant email address can request a reset via requestPasswordResetEmailOTP or forgetPasswordEmailOTP on accent-insensitive databases, receiving the victim's OTP to take over the account." The identity used to FIND the row and the identity used to RECEIVE the secret are different normal forms.
+**Detection signal.** MySQL/MariaDB `utf8mb4_general_ci`/`utf8_general_ci`/`utf8mb4_unicode_ci` or SQL Server `*_CI_AS`; an email column with no binary/`_as_cs` collation; a reset handler that sends to `req.body.email` rather than `user.email`; login accepting both accented and unaccented forms of one address.
+**Impact.** Pre-auth account takeover through the reset/OTP flow — no victim interaction, one mailbox the attacker controls.
+**Transferable test.** Register `jose@` and `josé@` (where the provider allows it); request a reset for each and record which mailbox receives it and which account the reset changes. Then walk the variant battery — NFD decomposition, `ß`→`ss`, `ø`→`o`, dotted/dotless i, width variants, case — against login and reset separately. An OTP for an account you did not register, arriving in your mailbox, is the finding.
+**Rule.** The identifier that finds the account and the identifier that receives the secret must be the same normalized form; when the DB folds accents and the mailer does not, the reset OTP lands in the attacker's inbox.
+**Why it is a new general method.** The recorded normalization entries (Gmail dot-alias §17.539, Cognito/Flickr case collision) run through the LOGIN or identity-WRITE path with an attacker-chosen password; this one runs through OTP DELIVERY and adds collation-based diacritic folding plus mail-to-request-string.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1129 - THE AUTH RESULT STARTS AT "SUCCESS" AND ONLY THE EXPECTED SCHEME MAY OVERWRITE IT: `Authorization: Basic`/`Bearer` WITH NO PASSWORD LOGS YOU IN AS ANY USERNAME ON A KERBEROS-ONLY pgAdmin (CVE-2026-145783)
+
+**Source:** https://github.com/advisories/GHSA-xf9f-mv9x-68gf (CVE-2026-145783, Critical 9.3, published 2026-12-10; read 2026-12-13). Full entry at §INTAKE-2026-12-13/09.
+**Also known as:** fail-open scheme switch; default-true authenticator; "Negotiate or nothing" bypass.
+**Mechanism.** pgAdmin's header check "started from a successful result and replaced it only when the scheme was Negotiate". A login with no password plus `Authorization: Basic x` (or `Bearer`, `Digest`, `NTLM`, bare `Negotiate`) was treated as verified Kerberos, and pgAdmin "logged in the account named in the email field of the request". Server mode with Kerberos in `AUTHENTICATION_SOURCES`; before 9.19 the account was found by username alone, so the bootstrap admin was reachable.
+**Detection signal.** A host advertising `WWW-Authenticate: Negotiate`/`NTLM`, or an auth-source list naming Kerberos/SSO; a handler that reads `Authorization` for exactly one scheme; different responses for "no header" vs "wrong scheme".
+**Impact.** Pre-auth login as any known user, including the administrator, with that user's servers and stored credentials — database estate takeover.
+**Transferable test.** Send the login request with a known email, an EMPTY password, and `Authorization: Basic <base64(user:)>`; repeat with `Bearer x`, `Digest x`, `NTLM x`, `Negotiate` (no token), and no header as control. A session for the Basic/Bearer case while the no-header case redirects is the fail-open branch — one request per scheme, no brute force.
+**Rule.** An authenticator whose verdict variable starts True must prove every path that leaves it True; the bypass is the scheme the code does not handle, not a bad token.
+**Why it is a new general method.** The recorded Negotiate entries are connection reuse (curl `CURLAUTH_ANY`) and shape-only ADFS challenge validation — here the verification exists but the default branch returns success.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1130 - THE CANONICAL AUTHZ GATE READS "NO TENANT MEMBERSHIP" AS "ALL TENANTS" WHILE THE LIST QUERY READS IT AS "NO TENANTS": A PIVOTLESS ACCOUNT PASSES THE PER-OBJECT CHECK FOR EVERY COMPANY AND THE UI SHOWS NOTHING (Snipe-IT CVE-2026-130175)
+
+**Source:** https://github.com/advisories/GHSA-8hq6-r8cw-gqwh (CVE-2026-130175, High, published 2026-12-12; regression in v8.7.0, fixed v8.8.0; read 2026-12-13). Full entry at §INTAKE-2026-12-13/10.
+**Also known as:** empty-pivot universal key; empty-set semantics split; invisible cross-tenant write.
+**Mechanism.** A column rename dropped one conjunct from `Company::isCurrentUserHasAccess()`: `if (empty($userCompanyIds)) return true;` (was `&& is_null(...company_id)`). The same model's list scope still restricts pivotless actors with `whereNull(company_id)`. So an account with no company membership passes the canonical per-object gate for ANY company while its lists stay correctly scoped. PoC: floater1 (no pivot, `assets.view/edit`, `reports.view`) → `POST /reports/unaccepted_assets/1/delete` succeeded where an identically-permissioned company-scoped control was denied; `sent_reminder` shares the gate.
+**Detection signal.** Users creatable/editable into no-tenant state (`company_id` nullable, pivot clearable via bulk edit/import, "floater" setting); `if (empty($ids)) return true` beside `whereNull(...)` in the same model; scoped lists but unscoped direct object routes.
+**Impact.** Cross-tenant writes/deletes and reminder mails to another company's users, repeatable across ids — destructive tenant-boundary crossing that leaves no trace in the attacker's UI.
+**Transferable test.** Create an account with no tenant/group membership; with a control account of IDENTICAL permissions that IS in a tenant, request the same foreign object id on every sub-resource route (delete/remind/export/approve). 2xx for pivotless and 403 for the control = the bug (a write: get sign-off on production). Also grep the model for `empty(` + `return true` near a `whereNull` scope.
+**Rule.** An empty membership set must mean the same thing everywhere — when the gate defaults to allow and the list defaults to deny, the pivotless account is a universal key.
+**Why it is a new general method.** §17.297 is a coarse predicate satisfied by one object grant; here the predicate is a default-allow on an empty collection, and the list/detail disagreement is what hides it.
+**Reproduced by us:** no - UNVERIFIED (advisory's own end-to-end PoC quoted).
+
+### §17.1131 - `preg_match(...) !== false` ACCEPTS EVERY STRING: THE SESSION-ID COOKIE IS THE SESSION FILENAME, SO `Cookie: sid=../../webroot/x.php` WRITES A SERIALIZED SESSION — CARRYING YOUR VALUES — TO AN ATTACKER-CHOSEN PATH, WHERE IT EXECUTES AS PHP (Spiral Framework CVE-2026-77402)
+
+**Source:** https://github.com/advisories/GHSA-c84m-p8px-4wpx (CVE-2026-77402, Critical 9.8, published 2026-07-15, updated 2026-12-11; read 2026-12-13). Full entry at §INTAKE-2026-12-13/11.
+**Also known as:** inert allowlist; cookie-derived filename; session-write-to-code.
+**Mechanism.** `Session::validID()` compared `preg_match()` with `!== false`, so the allowlist accepted every string; `FileHandler::getFilename()` concatenated the client cookie id onto the session directory with no `basename()`/`realpath()`. An unauthenticated `Cookie: sid=../../some/path` writes the serialized `$_SESSION` (creating directories) outside the session dir. Because session values are attacker-influenced (form repopulation, search term, username), a `.php` target under a served directory turns the write into RCE; the same defect is session fixation.
+**Detection signal.** File-based session handler; session cookie not rotated at login; validators of the form `preg_match(...) !== false` / `strpos(...) != false`; session id excluded from cookie encryption.
+**Impact.** Pre-auth arbitrary file write → RCE as the web-server user; or session fixation/ATO.
+**Transferable test.** Send `Cookie: <sess>=../../<dir>/x` plus `..%2f`, `..\\`, absolute `/tmp/x`, a 300-char id; place a unique marker in a session-backed field first; look for the written file directly or through an LFI/download route; separately check whether the session id survives login unchanged.
+**Rule.** A validator that compares `preg_match` to `!== false` is not a validator, and any cookie-derived filename must be `basename()`ed — check the pattern AND the path join.
+**Why it is a new general method.** The recorded PHP/Tomcat session entries use a session file as an LFI→RCE TARGET poisoned by another primitive; here the session component itself writes at an attacker path from a cookie alone.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1132 - THE AUTH MIDDLEWARE SKIPS JWT VERIFICATION WHILE THE INSTANCE HOLDS "ONE OR FEWER USERS": A FRESH DEPLOYMENT ANSWERS `GET /app/configs` WITH SMTP PASSWORDS AND ACCEPTS A PATCH THAT REPLACES ITS AUTH SETTINGS (Palmr CVE-2026-147847)
+
+**Source:** https://github.com/advisories/GHSA-j9fx-985r-3rq3 (CVE-2026-147847, Critical 9.1, published 2026-12-11; read 2026-12-13). Full entry at §INTAKE-2026-12-13/12.
+**Also known as:** count-gated auth exemption; bootstrap state as an auth bypass; row-count setup mode.
+**Mechanism.** Palmr's `adminPreValidation` hook "skips JWT verification when one or fewer user accounts exist", so an unauthenticated caller can `GET /app/configs` (SMTP passwords, auth-provider secrets) and `PATCH /app/configs` plus logo endpoints to alter authentication and SMTP settings. The exemption is keyed on a row count, not on a one-time setup token, and returns whenever the count returns to the threshold.
+**Detection signal.** Setup/first-run wizard routes; auth middleware containing a user count/migration/install check; config GET returning secret fields with no cookie; registration closed while config reads are open.
+**Impact.** Secrets disclosure (mail + IdP takeover, phishing from the product's own infrastructure) plus rewrite of the authentication configuration on a fresh/single-user deployment.
+**Transferable test.** On an authorized fresh deployment, request every config/settings/setup route anonymously before creating the first user; create the admin and repeat with no token; delete/demote the only user in a lab copy and repeat; diff the anonymous vs authenticated config response for secret fields.
+**Rule.** "First run" must be a one-time token, never a row count — a count-gated auth exemption comes back whenever the count comes back.
+**Why it is a new general method.** The Fail2Install entry (ledger ~24876) needs an induced DB ERROR to make the app believe it is uninstalled; here no error is needed and the sink is a config read/write rather than an installer.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1133 - "ADMINISTRATOR" OF WHICH SERVER? A SUPPORT BOT CHECKED THE CALLER'S ROLE IN THE GUILD WHERE THE COMMAND RAN AND APPLIED THE RESULT TO ONE GLOBAL SETTINGS OBJECT: ADD THE BOT TO YOUR OWN SERVER, BECOME ITS ADMIN, REFUND PAYMENTS AND CANCEL CUSTOMERS' SUBSCRIPTIONS (Postiz CVE-2026-150703)
+
+**Source:** https://github.com/advisories/GHSA-56m6-4r4m-qf47 (CVE-2026-150703, Critical 9.4, published 2026-12-12; read 2026-12-13). Full entry at §INTAKE-2026-12-13/13.
+**Also known as:** tenant-local role authorizing a global action; wrong-scope RBAC; bot install → billing control.
+**Mechanism.** The bot asked only "does the caller hold Administrator in the server where the command was run", never which server: it registered commands in every guild it joined, kept one settings set for all, and never left the vendor's server. Since "Discord applications can be added to any server by anyone unless the owner turns off public installation, which is the default", an attacker creates a guild, installs the bot, is Administrator there, and gets every admin function — integrations, settings, adding themselves to the billing dashboard, refunds and subscription changes.
+**Detection signal.** Chat-ops bot / marketplace app installable into any workspace; admin commands available in every install; one settings row for all tenants; billing commands in the same set as configuration; public installation enabled.
+**Impact.** Vendor-global configuration takeover plus monetary loss (refunds, cancellations) and customer-account integrity — from a workspace the attacker owns.
+**Transferable test.** Install the app into a workspace you own (authorized), confirm you are its admin, run every admin/config/billing command, and after each check the vendor's dashboard/billing for a global effect; control with a non-admin in the same workspace (must be denied).
+**Rule.** A role check must name the tenant it checks against — "admin" of your own workspace must never be "admin" of the vendor's platform.
+**Why it is a new general method.** §17.297 is the wrong PREDICATE (any grant satisfies the gate); here the predicate is right and the SCOPE is wrong — the container is attacker-controlled while the state is global.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1134 - THE "YOU MAY ONLY GRANT WHAT YOU HOLD" CHECK LIVES IN THE ROLE-MANAGEMENT API, BUT THE GENERIC DECLARATIVE ENDPOINT WRITES THE SAME RBAC OBJECTS AS THE SERVER'S OWN IDENTITY — SO A PROJECT RBAC-MANAGER CREATES A BINDING TO A POWER THEY LACK AND READS THE PROJECT'S SECRETS (Kargo CVE-2026-77624, incomplete fix of GHSA-wp4p-hr79-q4g8)
+
+**Source:** https://github.com/advisories/GHSA-xx8h-gw9m-m95p (CVE-2026-77624, Critical, published 2026-12-11; read 2026-12-13). Full entry at §INTAKE-2026-12-13/14.
+**Also known as:** layer-local escalation check; declarative-path bypass; write-as-the-server.
+**Mechanism.** The prior fix added a per-request "requester must already hold every permission they confer" check in Kargo's dedicated Role-management layer. The generic endpoints (`POST`/`PUT /v1beta1/resources`, backing `kargo create -f` / `apply -f`) create raw Kubernetes RBAC objects and authorize only the coarse verb, then perform the write with the Kargo API server's own credentials — so Kubernetes' escalation prevention evaluates the server, not the requester. Three payloads: Role rules you do not hold; a RoleBinding to a more powerful Role/ClusterRole; a ServiceAccount OIDC claim annotation (`rbac.kargo.akuity.io/claim.*`) mapping your identity onto a privileged SA. Cluster-scoped variants escalate cluster-wide.
+**Detection signal.** A product with both a high-level RBAC API and a generic resource/apply/import path; writes performed with a service account rather than the requester; a prior CVE about granting more than you hold; claim annotations mapping identities to SAs.
+**Impact.** Limited project RBAC-management permission → project-admin and Secret read (Git/registry credentials, deploy tokens), i.e. lateral movement into the systems those secrets unlock.
+**Transferable test.** As a user who can create RBAC kinds in one project but cannot read secrets, POST a Role with `secrets/get` plus a RoleBinding to yourself through the GENERIC path, then read a secret; repeat with a ServiceAccount claim annotation. If the generic path accepts what the dedicated API refuses, the invariant is layer-local.
+**Rule.** An escalation check that lives in the dedicated API is bypassed by every generic write path — test the raw-resource endpoint and ask whether the write is performed as the caller or as the server.
+**Why it is a new general method.** The recorded "grant only what you hold" family is about role endpoints that never compare grants; here the comparison is correct and simply absent from the path the write takes.
+**Reproduced by us:** no - UNVERIFIED.
+
+## §17 additions — knowledge-intake 2026-12-13 (pass 31): 8 new general methods (§17.1135–§17.1142)
+
+### §17.1135 - AN ALLOWLIST KEYED ON PATH **POSITION** ASSUMES ONE URL SPELLING: DROP `/v1.54`, OR CARRY THE SAME MOUNT AS A VOLUME-DRIVER BIND, A NAMED VOLUME, `VolumesFrom`, OR MALFORMED JSON, AND THE BLOCKED BODY CREATES THE HOST-ROOT MOUNT (socket-proxy CVE-2026-150514)
+
+**Source:** https://github.com/wollomatic/socket-proxy/security/advisories/GHSA-c7vj-4cqh-8cv9 (CVE-2026-150514, critical, reporter CVSS 9.6 AV:A; fixed 1.13.0; read 2026-12-13). Full entry at §INTAKE-2026-12-13/15.
+**Also known as:** alternate-path protection failure; same capability, five carriers; version-prefix assumption.
+**Mechanism.** `checkBindMountRestrictions` located the endpoint "by fixed path position, so `pathParts[2] == "containers"` holds only when the `/v1.54` prefix is present. The daemon serves the same endpoints unversioned." Control pair: `POST /v1.54/containers/create` with `Binds=[/:/hostroot]` → 403; `POST /containers/create` same body → 201. Three further carriers for the same capability: a mount of `Type: volume` with the built-in local driver `o=bind`/`device=/`; a bind-backed named volume created via uninspected `POST /volumes/create` and referenced by name; `HostConfig.VolumesFrom`. Plus a parse fail-open: "Malformed JSON on an inspected endpoint was allowed through when the restriction parser could not decode it."
+**Detection signal.** A proxy/sidecar in front of a versioned API; two spellings of one route accepted by the backend; a capability with several encodings (driver options, named resource, inheritance); an allowlist that covers `create` but not the sibling creation endpoints; a parser whose error path allows.
+**Impact.** For a client granted only `POST /services/create` (Swarm drops `Privileged`/`PidMode`), the unversioned route mounts `/` into a service task that reads and writes the host's `/etc` — host root.
+**Transferable test.** Replay the blocked request with the version prefix removed/added, with a trailing slash and a matrix param; enumerate every alternate encoding of the capability; send truncated JSON; always run the canonical blocked form first. 403 on one spelling and 2xx on another is the finding.
+**Rule.** An allowlist matched on path position guards one spelling of a route, and the parser's error path is a second door.
+**Why it is a new general method.** The recorded normalization family compares two spellings for the authz layer; here the other spelling is never inspected at all, and four alternate encodings reach the same capability.
+**Reproduced by us:** no - UNVERIFIED (the reporter's 403/201 pairs and `/etc` run are quoted).
+
+### §17.1136 - THE FAIL-CLOSED ACL IS COMPUTED CORRECTLY AND THEN DISCARDED BY THE BULK HANDLER: `?bulk` ZIPs WHAT `GET` REFUSES, ON EXACTLY THE DIRECTORY WHOSE ACL CANNOT BE READ (goshs CVE-2026-150705)
+
+**Source:** https://github.com/goshs-labs/goshs/security/advisories/GHSA-3q39-wmcx-q397 (CVE-2026-150705, CWE-636/863; <=2.1.9, fixed 2.2.0; maintainer 5.9, CNA high; read 2026-12-13). Full entry at §INTAKE-2026-12-13/16.
+**Also known as:** dropped deny value; aggregate endpoint as a second authz implementation; error path allows.
+**Mechanism.** `findEffectiveACL` "deliberately returns `configFile{Auth: denyAllAuth}` together with an error for unreadable directories, dangling/unreadable `.goshs` files and malformed JSON. Every other caller passes this ACL to `applyCustomAuth` and is denied." In the bulk/ZIP walker the checks are guarded by `aclErr == nil`, "so on the error path the deny ACL is dropped and the file is appended to `filesCleaned` / written into the zip without any authorization check." Vendor's own observation: `direct=401 bulk=200 leaked=True`.
+**Detection signal.** File-server/serve-static products with `?bulk`/zip/export/backup; per-directory ACL files; a helper that returns `(denyACL, err)`; `if err == nil { checkACL() }`; one file that answers 401 directly and 200 through an aggregate route.
+**Impact.** "Anonymous disclosure of any file or whole subtree protected by a directory ACL whenever that ACL is unreadable or malformed - exactly the condition the fail-closed design was introduced to handle."
+**Transferable test.** Pick a protected file, note 401/403 on `GET`; request the parent as `?bulk`/zip/export and look inside; in a lab copy, chmod 000 or truncate one directory's ACL and repeat — the bulk route must still refuse.
+**Rule.** Every aggregate endpoint is a second authorization implementation — test it with the file the per-object route refuses, and again in the ACL's error state.
+**Why it is a new general method.** Recorded fail-open entries are auth decisions that default to allow; here the correct deny value exists and a CALLER drops it, only on the aggregate path.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1137 - THE TRUST RECORD **IS** THE AUTHORIZATION MODEL, SO EVERY WAY OF LOSING OR EDITING IT GRANTS MORE: NOT-FOUND = UNRESTRICTED, THE RESTRICTED CLIENT REWRITES ITS OWN PROJECT LIST, `X-<product>-forwarded-*` IS ACCEPTED FROM THE CLIENT, AND A RE-ENCODED CA CERT ESCAPES THE ENTRY (Incus CVE-2026-150682 / CVE-2026-150684)
+
+**Source:** https://github.com/lxc/incus/security/advisories/GHSA-9m5m-cr24-m367 (CVE-2026-150682 + CVE-2026-150684, 9.9; < v7.7.0; read 2026-12-13). Full entry at §INTAKE-2026-12-13/17.
+**Also known as:** absent record = allow; self-service restriction edit; credential-record decay.
+**Mechanism.** "A client certificate that could not be found in the trust store at the time of the permission check was treated as unrestricted. A restricted client can renew its own certificate while another of its requests is still in flight, and that request is then authorized without any restriction." Also: the client may "replace the list of projects it is confined to" on its own entry; in a cluster the internal forwarded-identity headers "were accepted from the client itself"; with `core.trust_ca_certificates` a restricted client could detach its certificate by replacing/deleting the entry or "presenting a re-encoded form of the same certificate", a CA-issued metrics certificate got full API access, and during startup the internal API was reachable before restrictions loaded. Revoked certificates "stayed usable in a number of cases" on open streams.
+**Detection signal.** Authz derived from a mutable record keyed by the credential; a not-found branch returning allow/default; endpoints letting a principal update its own record (scopes, projects, expiry); metrics-only credential classes; CA-signature-implies-trust; forwarded identity headers between peers; sessions authorized once at open.
+**Impact.** "Unrestricted access to Incus is equivalent to root access on the host" — every project and instance, and a revoked cert that keeps working.
+**Transferable test.** With a restricted credential: rotate it while a second request is in flight; PATCH your own record broader; send `X-<product>-forwarded-*` to a peer; present the same cert re-encoded; revoke and check an existing stream. Controls with the record present must 403.
+**Rule.** If the principal can write, rotate or delete the record that restricts it, the record is not a control — and "record not found" must be deny.
+**Why it is a new general method.** §17.1130 is an empty membership set read as allow; here the record exists and is made absent or rewritten by the principal, with a forwarding-header and a CA re-encode route in the same advisory.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1138 - A CONTAINER'S STORAGE VOLUME IS ALSO WHERE liblxc LOOKS FOR ITS CONFIG FILE: SHIP `config` AT THE TOP LEVEL OF AN IMAGE YOU PROVIDE, AND YOUR HOOK RUNS AS ROOT ON THE HOST — PLUS THE RENAME RACE WHERE "NOT FOUND" PASSES THE PROJECT CHECK (Incus CVE-2026-150681)
+
+**Source:** https://github.com/lxc/incus/security/advisories/GHSA-mmh3-jfjc-6vc2 (CVE-2026-150681, critical; < v7.7.0; read 2026-12-13). Full entry at §INTAKE-2026-12-13/18.
+**Also known as:** config file in the data directory; artifact-layout injection; rename-around-the-check.
+**Mechanism.** "The directory of a container is both its storage volume and the location where liblxc looks for a configuration file of its own. Incus never creates that file, but an image or backup could ship one at the top level of the volume, and liblxc then loaded it as the container's configuration." A client able to create a container from an image it provides, "including in a project with `restricted=true`, can have commands run as root on the host when the container starts." Separately the restriction checks "looked the object up again by name and silently passed when it was no longer found", so renaming a profile around a PUT stores `raw.lxc`. `security.syscalls.allow/deny` were copied unvalidated into the seccomp policy and `volatile.<device>.hwaddr` into the bridge's DHCP host file.
+**Detection signal.** An object whose data directory doubles as a runtime config directory; import/restore flows accepting a pre-populated directory; restriction checks that re-resolve by name after a lookup; engine-level keys passed through (`raw.lxc`, syscall lists, device MAC); tenant-writable DHCP entries on a shared bridge.
+**Impact.** Host root from a restricted project; or `raw.lxc` stored via the race (same terminal), or `security.idmap.isolated` dropped; DHCP entries redirect other instances' addresses.
+**Transferable test.** Import/start a volume whose root contains the runtime's config filename with a harmless hook marker, then look for the marker on the host; race a PUT against a rename of the same profile; set a device MAC and read the bridge's DHCP host file.
+**Rule.** When a tenant-controlled directory is also a runtime config directory, every file in it is an input — and any check that re-looks-up by name can be raced with a rename.
+**Why it is a new general method.** Recorded config-injection entries target the web server's directory; here the container runtime loads it from the volume, and the bypass is structural (image/backup import).
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1139 - THE FIRST PREFIX MATCH RETURNS, SO `/data/` SHADOWS `/data/secret/` AND THE DENY IS NEVER CONSULTED — THEN `MOVE` CARRIES THE DENIED COLLECTION TO A PATH THE DENY DOES NOT COVER (hacdias/webdav CVE-2026-150516)
+
+**Source:** https://github.com/hacdias/webdav/security/advisories/GHSA-93vf-vcw9-7v4f (CVE-2026-150516, high; 9.1 unauthenticated when no `users:` block; fixed 5.15.1; read 2026-12-13). Full entry at §INTAKE-2026-12-13/19.
+**Also known as:** ACL rule shadowing; bare-collection form; MOVE-as-exfil.
+**Mechanism.** `allowedAt` resolved a path in two passes: the first returned "as soon as any rule prefix-matched", the second (which handles the bare collection `/c` from a rule written `/c/`) "only ran when the first matched nothing". "With rules `/data/` and `/data/secret/`, a request for `/data/secret` took `/data/`'s permissions and the deny rule was skipped." The shadow could come from a `regex` rule (`matchesCollection` skips regex, `Matches` does not) or from the global block under `rulesBehavior: append`. Because reads inside the collection were still refused at their real paths, `MOVE`/`COPY` became the primitive: PoC `GET /data/secret/flag.txt` → 403, `MOVE /data/secret` → `/data/exposed` 201, `GET /data/exposed/flag.txt` → TOPSECRET.
+**Detection signal.** Prefix-rule ACLs on file servers/object stores/CMS; bare collection vs children behaving differently; first-match-wins where docs say last-match-wins; rules merged from several sources with different matchers; `MOVE`/`COPY`/`PROPFIND` allowed.
+**Impact.** Read, enumerate or DELETE a denied collection at any depth; `COPY` leaves the original so the deny still looks enforced; unauthenticated on default configs.
+**Transferable test.** Lab: `/data/` allow + `/data/secret/` deny, then `GET` the child (control 403) → `GET` the bare collection → `MOVE` the collection → read at destination. Live: for any 403 folder, try it without the trailing slash, then `MOVE`/`COPY` the FOLDER itself.
+**Rule.** An ACL that returns on the first prefix match lets a broad allow shadow a narrow deny, and renaming the object is how you carry it out from under the rule.
+**Why it is a new general method.** Recorded path-normalization entries are layer disagreements about which resource a name refers to; here the rule list itself resolves wrongly and the shadowed object can be relocated.
+**Reproduced by us:** no - UNVERIFIED.
+
+### §17.1140 - THE TENANT NAMES THE PROVIDER URL, SO THE CONTROLLER POSTS **ITS OWN MOUNTED SERVICEACCOUNT TOKEN** TO THE TENANT'S LISTENER: TOKEN → CLUSTER-WIDE SECRETS → `node-kubeconfigs` → `localhost-recovery.kubeconfig` = `system:admin` (external-secrets-operator CVE-2026-130877)
+
+**Source:** https://github.com/advisories/GHSA-c8x3-4jf8-r3x9 (CVE-2026-130877, 9.9) + the reporter's full chain in https://bugzilla.redhat.com/show_bug.cgi?id=2582108 (OpenShift 4.20.46 / 4.21.10, ESO 1.2.1, operand 2.5.0; reproduced by the reporter). Read 2026-12-13. Full entry at §INTAKE-2026-12-13/20.
+**Also known as:** controller-token reflection; confused deputy with the deputy's own identity; recovery-kubeconfig hop.
+**Mechanism.** "An ordinary user who can create a Secret, SecretStore, and ExternalSecret can use the legacy Akeyless `authSecretRef.secretRef` fields with `accessType=k8s` to make the controller send its mounted ServiceAccount token to an attacker-controlled endpoint. On the tested installation, the relevant custom-resource permissions were aggregated into the built-in `edit` and `admin` roles." Then: "The token was not itself cluster-admin, but its cluster-wide Secret access allowed it to read `openshift-kube-apiserver/node-kubeconfigs`. The receiver used the existing `localhost-recovery.kubeconfig`, which authenticated as `system:admin`, to grant cluster-admin to the original user." The controller role could also create `serviceaccounts/token` cluster-wide.
+**Detection signal.** Operators/controllers that accept a provider endpoint, webhook, registry host or bucket URL from a tenant-writable CR; auth modes `k8s`/`podIdentity`/`workloadIdentity`/`irsa` plus "legacy" fallbacks; a controller SA with cluster-wide secret read; `node-kubeconfigs`/`localhost-recovery.kubeconfig` readable in some namespace; CRD rights inside the built-in `edit` role.
+**Impact.** Namespace developer → cluster-admin, no administrator assistance after deployment.
+**Transferable test.** Lab cluster, as a namespace `edit` user: point the provider at your listener with the k8s auth mode, capture the bearer token, decode and enumerate its RBAC, then look for `*kubeconfig` objects. Never production without sign-off.
+**Rule.** Wherever a controller authenticates outbound with its own identity to a destination the tenant names, the tenant can make the deputy hand over its credential.
+**Why it is a new general method.** Recorded SSRF entries steal a node credential through a fetch primitive; here a declarative CR field triggers reflection of the controller's own projected token, with the recovery-kubeconfig hop as terminal.
+**Reproduced by us:** no - UNVERIFIED (the reproduction is the reporter's).
+
+### §17.1141 - ONE PER-USER CODE, THREE FLOWS: THE UNSUBSCRIBE FOOTER OF EVERY MASS MAILING CARRIES THE SAME `emailcode` THE PASSWORD-RESET PAGE COMPARES AGAINST, AND USING THE LINK NEVER ROTATES IT (Question2Answer CVE-2026-151064)
+
+**Source:** https://github.com/advisories/GHSA-rmp9-pf99-cm6q (CVE-2026-151064, 7.4) + source at `5a43593` (`pages/reset.php`, `pages/unsubscribe.php`, `app/mailing.php`, `app/users-edit.php`). Read 2026-12-13. Full entry at §INTAKE-2026-12-13/21.
+**Also known as:** credential-source confusion; token minted by the wrong flow; publish-a-secret-in-a-footer.
+**Mechanism.** `qa_mailing_send_one()` mints or reuses the user's `emailcode` and appends `qa_path_absolute('unsubscribe', array('c' => $emailcode, 'u' => $handle))` to the message. `unsubscribe.php` validates that code against the same column and only sets a flag. `reset.php` accepts `code` from POST or GET `c` and compares `strtolower(trim($userInfo['emailcode'])) == strtolower($code)`, then `qa_finish_reset_user()` sets the password and logs the caller in. The window is bounded honestly: `qa_finish_reset_user` clears the column afterwards (`// to prevent re-use of the code`), so one leaked link = one reset, reopenable by the next mailing.
+**Detection signal.** A single per-user column (`emailcode`, `confirm_code`, `unsub_token`) read by confirmation, unsubscribe and reset; reset accepting the code as a GET parameter; unsubscribe that validates but never clears; mailing footers carrying `c`/`u`.
+**Impact.** Account takeover from a forwarded, archived or shared-mailbox copy of any mass mailing — no mailbox access needed.
+**Transferable test.** Harvest every token-shaped parameter from every link in a mailing, then submit each to the password-reset endpoint for the same handle and, as control, a different handle; try `?c=`, `?code=`, `?token=` and the POST body.
+**Rule.** A per-user code is single-purpose only if the flows that read it are the same flow — check what else compares against that column and whether using the link rotates it.
+**Why it is a new general method.** The recorded unsubscribe entry is a predictable-id IDOR write; the recorded token-purpose entry checks a signature across two authorization fields — here two flows read the SAME stored string, so rotation, not an audience claim, is the control.
+**Reproduced by us:** no - UNVERIFIED (source read; no instance run).
+
+### §17.1142 - THE GATEWAY **APPENDS** ITS CONSUMER HEADER AFTER YOURS: ANY VALID CREDENTIAL PLUS `X-Mse-Consumer: admin_consumer` RUNS YOU AS THE ADMIN — AND THE FIX SHIPPED IN SOURCE TWO RELEASES BEFORE IT SHIPPED IN THE BINARIES (Higress CVE-2026-151060)
+
+**Source:** https://github.com/higress-group/higress/security/advisories/GHSA-4jx5-gxj3-xx54 (CVE-2026-151060, CWE-290; submission 9.1, CNA row 7.6; fixed artifacts in 2.2.8: basic-auth/oauth 2.0.1, hmac-auth 2.0.2; read 2026-12-13). Full entry at §INTAKE-2026-12-13/22.
+**Also known as:** append-not-replace identity header; duplicate-header spoof; stale plugin artifact.
+**Mechanism.** The 2.0.0 plugins "put the gateway's value after the client's, so any authenticated consumer can act as any other consumer, including the `admin_consumer` of ai-quota"; the fix is that basic-auth/oauth "remove any caller-supplied `X-Mse-Consumer` before writing the gateway-resolved consumer". Affected deployments need "a downstream policy or backend that trusts the first consumer identity header" and a caller with "an ordinary valid credential". Delivery defect: "The source fix in Higress 2.2.5 did not establish that these three plugin binaries had been rebuilt" — the `2.0.0`/`latest` artifacts and the `plugin-server:2.2.6` copies were built 2025-07-10. hmac-auth 2.0.1 then removed both values; 2.0.2 removes only the caller's.
+**Detection signal.** Gateways/meshes/WAFs injecting identity headers (`X-User-Id`, `X-Auth-User`, `X-Forwarded-User`, `X-Scope-OrgID`); plugins distributed as separate artifacts with `latest` tags; a backend reading the first header value or splitting a comma-joined one; a form-body identity field beside the header; docs saying "sets X" but never "removes any existing X".
+**Impact.** Cross-tenant action as another consumer (quota changes demonstrated); with a billing-mapped consumer, monetary.
+**Transferable test.** Send a duplicate identity header (two lines, then comma-joined, then header + same-named form field) with your own valid credential to an endpoint that echoes the resolved identity; if it names the other consumer, the gateway appends. On the operator side compare the plugin artifact sha256, not the product version.
+**Rule.** An identity header is trustworthy only if the injector removes the caller's copy first — test with a forged value plus one valid credential, and verify the binary digest.
+**Why it is a new general method.** Recorded header-trust entries are backends trusting a header nobody strips; here the gateway sets it correctly and the order of an append is the defect, which is invisible unless you send a duplicate.
+**Reproduced by us:** no - UNVERIFIED.
+

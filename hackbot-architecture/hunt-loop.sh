@@ -28,6 +28,14 @@ gct(){ local n; n=$(grep -c "$@" 2>/dev/null); printf '%s' "${n:-0}"; }
 
 
 TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,probes,recon,hunt,chain,validate"; DRY=0
+
+# ---- P0 SAFETY: operator stop switch (fail closed, never auto-resume) ----
+STOP_FILE="${HUNT_STOP_FILE:-/root/state/STOP}"
+export HUNT_STOP_FILE="$STOP_FILE"
+stop_check(){ if [ -f "$STOP_FILE" ]; then log "STOP file present ($STOP_FILE) — refusing to continue, no auto-resume"; exit 130; fi; }
+on_signal(){ log "STOP: signal received — halting; children terminated; no auto-resume"; touch "$STOP_FILE" 2>/dev/null; pkill -TERM -P $$ 2>/dev/null; exit 130; }
+trap on_signal INT TERM
+
 HOSTS_FILE=""; EXCL_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -46,6 +54,11 @@ done
 HA=/root/hackbot-architecture
 STATE=/root/state/recon/$SLUG; SURF=$STATE/surface; DEL=$STATE/delta; LOGD=$STATE/logs
 LOOPD=$STATE/loop
+# ---- P0: scope/policy config must exist before ANY stage runs (fail closed) ----
+export HUNT_SCOPE_CONFIG="${HUNT_SCOPE_CONFIG:-$STATE/scope.json}"
+export HUNT_POLICY_CONFIG="${HUNT_POLICY_CONFIG:-$STATE/policy.json}"
+[ -f "$HUNT_SCOPE_CONFIG" ] || { printf "FATAL: no scope config at %s — fail closed\n" "$HUNT_SCOPE_CONFIG" >&2; exit 78; }
+[ -f "$HUNT_POLICY_CONFIG" ] || { printf "FATAL: no policy config at %s — fail closed\n" "$HUNT_POLICY_CONFIG" >&2; exit 78; }
 mkdir -p "$STATE" "$SURF" "$DEL" "$LOGD" "$LOOPD" "$LOOPD/validations"
 LOG="$LOGD/pass-$(date +%Y%m%d-%H%M)-$SLUG.log"
 LEADS="$LOOPD/leads.jsonl"; CHAINS="$LOOPD/chains.jsonl"; HELD="$LOOPD/held.jsonl"
@@ -87,6 +100,13 @@ to this loop, which is why RXSS/stored XSS never got found):
   $VSKILL/vulnerabilities/xss.md                 <- per-context payload tables + impact tiers
   $VSKILL/references/advanced-recon.md          <- MASTER recon: stages R0-R8, box modes, file-class matrix, DONE gates
   $VSKILL/references/testing-payloads.md         <- concrete request templates
+
+RETRIEVED KNOWLEDGE (queried by signal for THIS class — not a static list; from learning.py):
+$(python3 "$HA/learning.py" retrieve --for "${CLASS:-generic}" --program "$HUNT_POLICY_CONFIG" 2>/dev/null | sed 's/^/  /' || echo "  (knowledge base empty for this class — record a gap rather than inventing a technique)")
+
+FALSE-POSITIVE DISCIPLINE: before reporting, run the discriminators in
+  $VSKILL/vulnerabilities/xss.md#false-positive-discriminators
+A candidate is NOT a finding. Only an independent validator may promote it.
   $VSKILL/references/js-dom-sink-review.md       <- source->sink review for DOM XSS
   $VSKILL/vulnerabilities/{sqli,ssrf,idor-bac,csrf,file-upload,graphql,oauth,rce,lfi}.md
   $VSKILL/references/{waf-bypass,severity-escalation,false-positive-elimination,chaining}.md
@@ -139,7 +159,8 @@ run_hermes(){ timeout 2400 hermes -z "$(cat "$1")" --yolo >> "$LOG" 2>&1; }   # 
 run_opencode(){ timeout 2400 opencode run "$(cat "$1")" -f "$LEADS" -f "$SKILL_CORE" >> "$LOG" 2>&1; }
 run_commandcode(){ timeout 2400 commandcode -p "$(cat "$1")" --tools-all --permission-mode yolo --max-turns "${2:-80}" >> "$LOG" 2>&1; }
 
-run_stage(){ # run_stage <recon|hunt|chain|validate> <prompt-file> [turns]
+run_stage(){
+  stop_check # run_stage <recon|hunt|chain|validate> <prompt-file> [turns]
   local stage="$1" pf="$2" turns="${3:-60}"
   case "$stage" in
     recon|hunt)
@@ -230,6 +251,91 @@ for r in pairs:
         open(sys.argv[2], "a").write(json.dumps(line) + "\n")
 PY
     [ "$live" -gt 0 ] && log "   seeded $live DOM concat-live pair(s) into $LEADS"
+  fi
+
+  # 4. INJECTABLE TUPLES -> deterministic injection suite (SQLi/SSRF/SSTI/cmdi/NoSQL/LDAP).
+  #    This is the recon->injection handover: tuples carry endpoint+method+carrier+param+sample,
+  #    so the suite never restarts from guesswork.
+  python3 "$HA/mk_injectable_tuples.py" --urls "$SURF/urls.txt" --params "$SURF/params.txt" \
+    ${HOSTS_TXT:+--allow "$HOSTS_TXT"} --out "$pdb/injectable-tuples.jsonl" >>"$LOG" 2>&1
+  if [ -s "$pdb/injectable-tuples.jsonl" ]; then
+    local injflags="" ooburl=""
+    [ "${PROBE_TIME:-0}" = "1" ] && injflags="--time"
+    if [ "${PROBE_OOB:-1}" = "1" ]; then
+      ooburl="http://127.0.0.1:${PROBE_OOB_PORT:-18931}"
+      if ! curl -sf -m 3 "$ooburl/health" >/dev/null 2>&1; then
+        nohup python3 "$HA/oob_collector.py" --port "${PROBE_OOB_PORT:-18931}" \
+          --log "$LOOPD/oob-hits.jsonl" >>"$LOG" 2>&1 &
+        sleep 1
+        log "   OOB collector started on $ooburl (self-hosted, loopback)"
+      fi
+    fi
+    timeout 1200 python3 "$HA/run_injection_suite.py" --tuples "$pdb/injectable-tuples.jsonl" \
+      --out "$pdb/injection.json" --leads "$LEADS" --max-tuples "${PROBE_INJ_MAX:-5}" \
+      --delay "${PROBE_DELAY:-2}" ${ooburl:+--collector "$ooburl"} $injflags >>"$LOG" 2>&1
+    local ic; ic=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r.get('verdict')=='CANDIDATE'))" "$pdb/injection.json" 2>/dev/null || echo 0)
+    cand=$((cand+ic))
+    log "   injection suite: $(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$pdb/injection.json" 2>/dev/null || echo 0) module run(s), $ic candidate(s)"
+  fi
+
+  # R03 technology fingerprint (routes known-CVE work; safe no-op when unreachable)
+  timeout 180 python3 "$HA/tech_fingerprint.py" --url "http://$TARGET/" --no-path-probe \
+    --out "$pdb/fingerprint.json" >>"$LOG" 2>&1 || true
+  if [ -s "$pdb/fingerprint.json" ]; then
+    log "   fingerprint: $(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1])).get('components',[])))" "$pdb/fingerprint.json" 2>/dev/null || echo 0) component(s)"
+  fi
+
+  # R02 provenance: every tuple records WHERE it was discovered (urls / js / crossjoin)
+  if [ -s "$pdb/injectable-tuples.jsonl" ]; then
+    python3 - "$pdb/injectable-tuples.jsonl" "$pdb/provenance.jsonl" <<'PROV' >>"$LOG" 2>&1 || true
+import json, sys, datetime
+src, out = sys.argv[1], sys.argv[2]
+n = 0
+with open(out, "w") as fh:
+    for line in open(src, encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            t = json.loads(line)
+        except Exception:
+            continue
+        fh.write(json.dumps({"ts": datetime.datetime.now().isoformat(),
+                             "host": t.get("host"), "path": t.get("path"),
+                             "param": t.get("param"), "method": t.get("method"),
+                             "carrier": t.get("carrier"),
+                             "source": t.get("source", "unknown"),
+                             "scope": t.get("scope", "unknown")}) + "\n")
+        n += 1
+print(f"provenance rows: {n}")
+PROV
+    log "   provenance: $(wc -l < "$pdb/provenance.jsonl" 2>/dev/null || echo 0) row(s)"
+  fi
+
+  # 5. AUTHORIZATION + RACE (only when the operator supplied identities for this target).
+  #    Authz is not "a 401 appeared": it is an identity x object comparison with the allowed
+  #    path as positive control. Race is a concurrency count, with the locked endpoint as control.
+  local ACFG="$STATE/auth-config.json"
+  if [ -f "$ACFG" ]; then
+    timeout 900 python3 "$HA/authz_probe.py" --config "$ACFG" --out "$pdb/authz.json" --db 1 >>"$LOG" 2>&1
+    local ac; ac=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('candidates',0))" "$pdb/authz.json" 2>/dev/null || echo 0)
+    cand=$((cand+ac))
+    log "   authz: $ac candidate(s)"
+    if python3 -c "import json,sys;c=json.load(open(sys.argv[1]));sys.exit(0 if c.get('race_vuln_endpoint') else 1)" "$ACFG" 2>/dev/null; then
+      timeout 300 python3 "$HA/race_probe.py" --config "$ACFG" --i-authorise --out "$pdb/race.json" >>"$LOG" 2>&1
+      local rc_; rc_=$(python3 -c "import json,sys;print('yes' if json.load(open(sys.argv[1]))['verdict']=='CANDIDATE' else 'no')" "$pdb/race.json" 2>/dev/null || echo no)
+      [ "$rc_" = "yes" ] && { cand=$((cand+1)); log "   race: CANDIDATE (double-spend demonstrated)"; }
+    fi
+  else
+    log "   authz/race skipped: no $ACFG (credentials required — recorded as BLOCKED, not negative)"
+  fi
+
+  # R40 resource gate: never start agent stages on a saturated host
+  if ! python3 "$HA/ops.py" resources --max-agents "${PROBE_MAX_AGENTS:-4}" >>"$LOG" 2>&1; then
+    log "   RESOURCE GATE: host over threshold — skipping agent stages this pass"
+    : > "$LOOPD/.resource_blocked"
+  else
+    rm -f "$LOOPD/.resource_blocked"
   fi
 
   log "   probes: $n reflection URL(s) tested, $cand candidate(s)"
