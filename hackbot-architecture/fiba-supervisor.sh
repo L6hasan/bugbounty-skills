@@ -21,13 +21,15 @@ SUPLOG=$ST/supervisor.log
 GAP=$(( ${FIBA_LOOP_GAP_MIN:-40} * 60 ))
 mkdir -p "$ST"
 log(){ printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$SUPLOG"; }
-log "══ $SLUG supervisor start (phases=coverage,recon,hunt,chain,validate gap=${FIBA_LOOP_GAP_MIN:-40}m) ══"
+log "══ $SLUG supervisor start (phases=coverage,probes,recon,auth,hunt,chain,l6,validate,report,l10 gap=${FIBA_LOOP_GAP_MIN:-40}m) ══"
 while true; do
   log "CYCLE begin"
   bash "$HA/hunt-loop.sh" --target "$TARGET" --slug "$SLUG" \
        --scope "$SCOPE" --hosts "$HOSTS" --exclusions "$EXCLUSIONS" \
-       --phases coverage,recon,hunt,chain,validate >>"$SUPLOG" 2>&1
+       --phases coverage,probes,recon,auth,hunt,chain,l6,validate,report,l10 >>"$SUPLOG" 2>&1
   rc=$?
+  if [ "$rc" -eq 2 ]; then printf '[%s] CYCLE FAILED rc=2 — required stage failed\n' "$(date '+%F %T')" >&2; fi
+  if [ "${HUNT_SUPERVISOR_ONCE:-0}" = "1" ]; then exit "$rc"; fi
   [ $rc -eq 75 ] && log "CYCLE skipped — another $SLUG pass holds the lock"
   if [ $rc -eq 3 ]; then
     log "CYCLE BLOCKED at the edge (rc=3) — backing off 60m"

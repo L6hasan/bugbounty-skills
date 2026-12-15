@@ -32,7 +32,7 @@
 # ══════════════════════════════════════════════════════════════════════════════
 set -uo pipefail
 HA=/root/hackbot-architecture
-STATE="$HA/state"
+STATE="${HACKBOT_NOTIFY_STATE_DIR:-$HA/state}"
 AUDIT="$STATE/notify-audit.jsonl"
 LOCAL="$STATE/notify-local.jsonl"      # the human-readable "leads held" ledger
 BLOCKERS="$STATE/blockers.jsonl"
@@ -145,7 +145,14 @@ sys.exit(0)
 PY
 }
 
-cmd_check(){ local r; r="$(eligibility "$1")"; local rc=$?
+cmd_check(){ local id="${1:-}"
+  # SIGNED GATE (L5.3): both file and ID arguments must resolve to a signed validation record.
+  if ! python3 "$HA/gate.py" check "$id" >/dev/null 2>&1; then
+    echo "SUPPRESSED: signed gate refused (no signed validation record for $id)"
+    printf '{"ts":"%s","action":"suppressed","reason":"signed gate refused","arg":"%s"}\n' "$(date -Is)" "$id" >> "$LOCAL"
+    return 1
+  fi
+  local r; r="$(eligibility "$1")"; local rc=$?
   r="${r:0:300}"
   if [ $rc -eq 0 ]; then audit "$1" yes finding "eligible"; echo "$r"; else audit "$1" no finding "${r:-ineligible}"; echo "SUPPRESSED: ${r:-ineligible}"; fi
   return $rc; }
@@ -199,6 +206,19 @@ cmd_digest(){ # $1 slug, $2 text
   if [ "${HACKBOT_NOTIFY_DIGEST:-0}" != "1" ]; then log "digest held locally: $1"; return 0; fi
   bash "$HA/notch.sh" "$2" >/dev/null 2>&1 || true; return 0; }
 
+cmd_operator(){ # $1 text file or text — EXPLICIT operator-requested status: never suppressed
+  local body="$1"
+  if [ -f "$body" ]; then
+    python3 "$HA/notify.py" --category operator_request --file "$body" --requested --task-id "${2:-}" --report-path "$body"
+  else
+    python3 "$HA/notify.py" --category operator_request --text "$body" --requested --task-id "${2:-}"
+  fi
+}
+
+cmd_task_report(){ # $1 text, $2 task id — task completion report, delivered because requested
+  python3 "$HA/notify.py" --category task_completion --text "$1" --task-id "$2" --requested
+}
+
 cmd_suppress(){ hold "$1" "$2" "$3"; audit "$1" no "$2" "$3"; log "lead held locally: $1/$2"; }
 
 cmd_report(){ python3 - "$AUDIT" "$LOCAL" "${1:-25}" <<'PY'
@@ -216,9 +236,22 @@ PY
 
 case "${1:-}" in
   check)    cmd_check "${2:?usage: check <id|file>}" ;;
-  finding)  cmd_finding "${2:?usage: finding <id|file> [msg]}" "${3:-}" ;;
+  finding)
+    if [ -f "${2:-}" ]; then
+      if ! python3 "$HA/gate.py" check "$2" >/dev/null 2>&1; then
+        printf '{"ts":"%s","action":"suppressed","reason":"signed gate refused","file":"%s"}\n' "$(date -Is)" "$2" >> "$LOCAL"
+        echo "GATE REFUSED (unsigned/unvalidated record): $2" >&2
+        exit 1
+      fi
+    else
+      echo "GATE REFUSED: finding notifications require a validation record file" >&2
+      exit 1
+    fi
+    cmd_finding "${2:?usage: finding <id|file> [msg]}" "${3:-}" ;;
   blocker)  cmd_blocker "${2:?usage: blocker <slug> <text>}" "${3:-}" ;;
   digest)   cmd_digest  "${2:?usage: digest <slug> <text>}"  "${3:-}" ;;
+  operator) cmd_operator "${2:?usage: operator <file|text> [task-id]}" "${3:-}" ;;
+  task-report) cmd_task_report "${2:?usage: task-report <text> <task-id>}" "${3:-}" ;;
   suppress) cmd_suppress "${2:?usage: suppress <slug> <kind> <text>}" "${3:-lead}" "${4:-}" ;;
   report)   cmd_report "${2:-25}" ;;
   audit-path) echo "$AUDIT" ;;

@@ -39,7 +39,7 @@ while IFS= read -r _line; do
 try: print(json.load(sys.stdin).get("id",""))
 except Exception: print("")' 2>/dev/null)
   [ -z "$_fid" ] && continue
-  if bash "$ROOT/notify-policy.sh" check "$_fid" >/dev/null 2>&1; then
+  if python3 "$ROOT/gate.py" check "$_fid" >/dev/null 2>&1 && bash "$ROOT/notify-policy.sh" check "$_fid" >/dev/null 2>&1; then
     printf '%s\n' "$_line" >> "$ELIGIBLE"
   else
     held=$((held+1))

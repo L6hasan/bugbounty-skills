@@ -36,6 +36,8 @@ while true; do
   logline "CYCLE $n begin"
   bash "$HA/microkeeper-loop.sh" all >>"$LOG" 2>&1
   rc=$?
+  if [ "$rc" -eq 2 ]; then printf '[%s] CYCLE FAILED rc=2 — required stage failed\n' "$(date '+%F %T')" >&2; fi
+  if [ "${HUNT_SUPERVISOR_ONCE:-0}" = "1" ]; then exit "$rc"; fi
   if [ "$rc" = "75" ]; then
     logline "CYCLE $n skipped — another pass holds .pass.lock; retrying in ${LOCK_RETRY}s"
     sleep "$LOCK_RETRY"

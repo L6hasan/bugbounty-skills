@@ -41,8 +41,9 @@ why: ${why}
 fi
 
 # ---- (a) validated qualifying findings ----
-for f in "$ST"/loop/validations/*.json; do
+for f in $(cat "$ST/gate-passed.txt" 2>/dev/null); do
   [ -e "$f" ] || continue
+  python3 "$HA/gate.py" check "$f" >/dev/null 2>&1 || continue
   sev=$(python3 -c 'import json,sys;print(str(json.load(open(sys.argv[1])).get("severity","")).lower())' "$f" 2>/dev/null || echo "")
   case "$sev" in
     *high*|*critical*)

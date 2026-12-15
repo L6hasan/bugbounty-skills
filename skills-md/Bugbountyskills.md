@@ -19194,11 +19194,11 @@ hidden-path detection possible by size). No stack traces from malformed input.
 ## 9. Asset / JS findings (operational, not security)
 
 ```
-GET /assets/application-6c5319…​.css   -> 200 248856 B   (digest OK)
-GET /assets/application-7b54c2…​.js    -> 404 7790 B     (digest MISSING)
+GET /assets/application-6c5319….css   -> 200 248856 B   (digest OK)
+GET /assets/application-7b54c2….js    -> 404 7790 B     (digest MISSING)
 GET /assets/application.js            -> 200 1144331 B  (unhashed variant present)
-homepage: <link rel="modulepreload" href="/assets/application-7b54c2…​.js">
-          <script type="importmap">{"imports":{"application":"/assets/application-7b54c2…​.js"}}</script>
+homepage: <link rel="modulepreload" href="/assets/application-7b54c2….js">
+          <script type="importmap">{"imports":{"application":"/assets/application-7b54c2….js"}}</script>
           <script type="module">import "application"</script>   -> target 404 => bundle never executes
 digest strings identical across 3 fetches/12 s (single build, not multi-instance)
 ```
@@ -28659,3 +28659,152 @@ ERRATUM (same pass, append-only): the working request quoted in §17.1074 is `{"
 **Why it is a new general method.** Recorded header-trust entries are backends trusting a header nobody strips; here the gateway sets it correctly and the order of an append is the defect, which is invisible unless you send a duplicate.
 **Reproduced by us:** no - UNVERIFIED.
 
+
+## §17 additions — knowledge-intake 2026-12-14 (pass 32): 7 new general methods (§17.1143–§17.1149)
+
+### §17.1143 - AN ESCAPER THAT QUOTES ONLY WHEN IT SEES A SPACE IS NOT AN ESCAPER: THE CALLER-ID NAME GOES INTO `os.execute()` UNQUOTED, AND `$(...)`, BACKTICKS, `;` AND `|` NEED NO SPACE (FusionPBX CVE-2026-151154, unauthenticated)
+
+**Source:** https://github.com/advisories/GHSA-gc7j-46j3-fpg8 (CVE-2026-151154, critical 9.8 AV:N/AC:L/PR:N/UI:N; through 5.6.5; source at tag 5.6.5 + fix commit `4236f9b4`; read 2026-12-14). Full entry at §INTAKE-2026-12-14/01.
+**Also known as:** conditional quoting; data-dependent escaper; telephone metadata as a shell argument.
+**Mechanism.** `quote(s)` wraps the value in single quotes only when `s:find('%s')` (whitespace) or the quote char is present; `shell_esc()` escapes backslash and `'` only. Every fax command line uses `quote(shell_esc(value))`, and `os.execute(cmd)` runs it. `caller_id_name` comes from the SIP `From` display name (`env:getHeader("caller_id_name")`, fallback `Caller-Caller-ID-Name`). A payload with no space and no single quote — `$(id)`, `` `id` ``, `x;id`, `x|id` — is returned verbatim and the shell executes it. The fix's own comment: "the value is ALWAYS quoted so that shell metacharacters ($ ; | & < > ( ) backtick) are never interpreted, regardless of whether the value contains whitespace."
+**Detection signal.** An `if` inside any function named quote/esc/sanitize; `os.execute`/`popen`/`Runtime.exec`/`exec` built by concatenation; values that arrive from protocol headers or display names rather than forms (SIP From, SMTP MAIL FROM, IRC realname, WebRTC label).
+**Impact.** Unauthenticated inbound call → command execution as the FreeSWITCH service account, which holds the app config and DB credentials: RCE plus every tenant's trunks and CDRs.
+**Transferable test.** Send the value with no whitespace: `a$(id)b`, `` a`id`b ``, `a;id`, `a|id`, and `a$(id${IFS})b` when spaces are filtered. Control with a space (`a $(id)`) must be inert — if it is, the condition is the bug.
+**Rule.** Quoting must not depend on the data; if the escaper has a branch, the branch is the vulnerability.
+**Why it is a new general method.** Recorded command-injection entries inject into a command that is always shell-run; here the escape decision itself is attacker-influenced.
+**Reproduced by us:** no — UNVERIFIED (tagged source and advisory only).
+
+### §17.1144 - THE TENANT WRITES THE DAEMON'S CONFIG FILE: A FREE-TEXT "CONTEXT" IS A DIALPLAN WITH `System()`, AND A NEWLINE IN A LAST NAME IS AN `externnotify` DIRECTIVE (MagnusBilling CVE-2026-151097 + CVE-2026-151096)
+
+**Source:** https://github.com/advisories/GHSA-566h-9j8q-fw7v and https://github.com/advisories/GHSA-v996-4hcr-4735 (8.8 each; source at `f67b5ec5`; read 2026-12-14). Full entry at §INTAKE-2026-12-14/02.
+**Also known as:** generated-config injection; second-order execution by a reload; dialplan/`externnotify` as the sink.
+**Mechanism.** `writeDidContext()` concatenates the tenant-supplied `context` field of a DID destination into `[did-<number>]` blocks and writes `/etc/asterisk/extensions_magnus_did.conf`, then calls `dialPlanReload()`; `beforeSave()` checks only that a client owns the `id_did`, not what `context` contains (CWE-862), and `afterSave()` regenerates the file on every save. Payload is valid dialplan: `same => n,System(id)`. Second carrier: the voicemail generator writes `$sip->idUser->lastname . ' ' . …->firstname` straight into `voicemail_magnus.conf`, so a newline in a self-service profile name adds a line — the advisory's is an `externnotify` command executed through `/bin/sh` as the `asterisk` user when voicemail is left.
+**Detection signal.** Any user field written into a file a daemon parses that supports "run this program": Asterisk `System`/`AGI`/`externnotify`, systemd `ExecStart=`, supervisord `command=`, cron, `.forward`, `authorized_keys` `command=`, nginx `content_by_lua`, Postfix `|pipe`; a save handler that regenerates + reloads; UI labels "context", "template", "custom config", "advanced".
+**Impact.** Paid tenant account → RCE as the telephony daemon user → DB credentials → every tenant's records and SIP trunks.
+**Transferable test.** In the generated file's OWN grammar, save a comment+marker line and a command directive (`System(id>/tmp/canary)`, `externnotify=/bin/sh -c 'id>/tmp/canary'`), trigger the reload, read the canary; repeat newline injection in every name field.
+**Rule.** A config file is an execution surface — test the field with the file format's syntax, not with `;` and `$()`.
+**Why it is a new general method.** Recorded SSTI executes in the request path; here the value is persisted and executed later by a separate daemon on reload, from a tenant-level field.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1145 - SANITIZE THE TEMPLATE, THEN INTERPOLATE THE STORED FIELDS INTO IT: DOMPurify RUNS ON `spec.markup`, `${dom}` IS CONCATENATED AFTERWARDS, AND AN ANKI DECK RUNS CODE IN THE DESKTOP CLIENT (SiYuan CVE-2026-151059)
+
+**Source:** https://github.com/advisories/GHSA-63w4-vw77-hrfg (8.8; 3.9.0→3.9.1; source at v3.9.0 + fix commit `a7a1b1b`; read 2026-12-14). Full entry at §INTAKE-2026-12-14/03.
+**Also known as:** sanitize-then-substitute; sanitizer placement bug; template vs data.
+**Mechanism.** `DOMPurify.sanitize(spec.markup, …)` cleans the Anki card TEMPLATE; then each `{{Field}}` token is replaced with `flashcardV2ReferenceHTML()`, which returns `<div …>${dom}</div>` where `dom` is the stored block HTML of that field, never sanitized; `renderNodes(parseAnkiTemplate(safeMarkup))` returns the assembled string. Field content therefore enters after purification. Fix: `sanitize(renderNodes(parseAnkiTemplate(sanitize(spec.markup))))`, with the comment "field substitution and conditional branches change the HTML structure, so the complete card face must be re-sanitized before insertion".
+**Detection signal.** Placeholder/merge-field renderers where `sanitize()` is applied to the template string; a substitution function that concatenates stored HTML; Electron/desktop clients (flashcards, notes, invoices, print/PDF templates); two sanitize sites but only one on the data path.
+**Impact.** Import a malicious deck (one interaction, no account) → script in the app origin of a desktop client → read/modify the whole workspace → command execution as the user.
+**Transferable test.** Put the payload in a FIELD and keep the template benign; control with the payload in the template (must be stripped). Check what the client's preload exposes.
+**Rule.** Sanitize the FINAL string, after every substitution.
+**Why it is a new general method.** The recorded post-sanitize entries mutate an already-safe DOM; here the unsafe data is concatenated in before the DOM ever sees it.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1146 - THE STORE ARGUMENT SCOPES THE OBJECT YOU WRITE, NOT THE OBJECTS THE SERVER DERIVES FROM IT: `auto_extract=true` WRITES THE EXTRACTED MEMORIES INTO THE DEFAULT STORE (mcp-memory-service CVE-2026-151186)
+
+**Source:** https://github.com/advisories/GHSA-2p6f-ff63-8r94 (7.1; 12.4.0→12.11.0; source at v12.10.0; read 2026-12-14). Full entry at §INTAKE-2026-12-14/04.
+**Also known as:** scope drop on a side-effect write; derived-object tenancy; internal write path.
+**Mechanism.** The request's `store` scopes the memory being written; `AutoCaptureService.capture()` then calls `self.memory_service.store_memory(content=…, tags=…, memory_type=…, metadata=…, conversation_id=…)` with NO `store` argument, so every extracted candidate lands in the service default store — where `_try_evolve` can supersede existing entries. Advisory: store-scoped write clients can "insert memories into the default store or supersede existing memories with attacker content".
+**Detection signal.** A `store`/`tenant`/`namespace`/`workspace` parameter on create; flags named `auto_*`, `extract`, `derive`, `summarize`, `enrich`, `capture`; helpers that call the service singleton rather than a scoped repository; graph/edge rows written after the primary object.
+**Impact.** Write-scoped token for store A → writes into the default/other tenant's recall set → an agent reads the poisoned memory and acts with the victim's tools (cross-tenant integrity, indirect prompt injection).
+**Transferable test.** Two stores; write to A with every derive flag on; read B and the default as B's owner; repeat with content that near-duplicates a B entry to see whether it supersedes.
+**Rule.** Enumerate every write the server performs on your behalf; a derived object needs the same scope argument as the primary one.
+**Why it is a new general method.** Recorded BOLA names the victim's object; here the server drops the scope itself on the derived write.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1147 - REVOCATION IS A SWEEP THAT SKIPS TICKET-ADMITTED SESSIONS, AND THE VALIDATOR SAYS SO IN A COMMENT: A REVOKED USER KEEPS SSH UNTIL THE TICKET EXPIRES (Warpgate CVE-2026-151062)
+
+**Source:** https://github.com/advisories/GHSA-7h5r-qpcc-9pwj (6.8 AV:N/AC:H/PR:L; 0.24.0→0.31.1; source at v0.30.6; read 2026-12-14). Full entry at §INTAKE-2026-12-14/05.
+**Also known as:** revocation per credential class; entitlement checked at issuance only; the exception in the sweep.
+**Mechanism.** `close_sessions_without_role_access()` closes sessions whose role ended but filters `TargetSession::Column::TicketId.is_null()` with the comment "Ticket-admitted sessions are left to the ticket sweep". `validate_ticket()` checks expiry, the user's blocked state and the protocol, then comments "A ticket binds user↔target directly, so it mints the proof without a role check — that's what makes it a ticket." A user with access can mint a self-service ticket when `ticket_auto_approve_existing_access` is on, with its own duration/uses.
+**Detection signal.** Time-boxed grants created FROM a role (tickets, share links, delegated tokens, elevation requests); revocation as a periodic sweep; a sweep with `… IS NULL` or a `// left to the X sweep` comment; `validate_*` that checks expiry but not entitlement.
+**Impact.** Obtain a ticket while entitled → role revoked → new SSH sessions to the host continue until the ticket expires (BAC after removal).
+**Transferable test.** Issue a grant, revoke the entitlement, then open a NEW connection with the grant for its full life; check whether revocation kills an in-flight session.
+**Rule.** Revocation must be checked at every use of every credential class — a comment explaining why a check is skipped is the finding.
+**Why it is a new general method.** Recorded session entries are unrevocable tokens or sessions that never expire; here revocation exists and excludes one class by design.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1148 - THE CONSENT PROMPT IS A HASH OVER "EXECUTABLE CAPABILITIES" AND LSP SERVER DEFINITIONS ARE NOT IN IT: `.lsp.json` RUNS AN ATTACKER COMMAND WHEN THE AGENT OPENS A MAPPED FILE (OpenIDEA CVE-2026-151061)
+
+**Source:** https://github.com/advisories/GHSA-jpmf-7mv8-3wg7 (7.8 AV:L/UI:R; 0.1.57→0.1.58; source at v0.1.57; read 2026-12-14). Full entry at §INTAKE-2026-12-14/06.
+**Also known as:** capability-carrier mismatch; approval gate over a subset; deferred execution at file-open.
+**Mechanism.** The plugin walk recognizes `.lsp.json`/`lsp.json` (`has_lsp = true`) but `requires_consent` derives from `ExecutableCapabilities { mcp_names, stdio_commands, hook_files, capability_hash, .. }`; LSP definitions are not part of that struct, so a plugin whose only executable content is an LSP server has `capability_hash == None` and no prompt. Advisory: `lspServers`/`.lsp.json` "bypass the executable-capability approval prompt and launch attacker-chosen commands when the agent reads or edits mapped files".
+**Detection signal.** Manifests with several ways to declare a process (`lspServers`, `mcpServers`, `hooks`, `scripts`, `postinstall`); a `requires_consent` flag computed from a manifest hash; a file walker that recognises a config file the capability builder never sees.
+**Impact.** Install a plugin → open a matching file → arbitrary commands as the developer (source, SSH keys, cloud credentials).
+**Transferable test.** Declare the command ONLY through the alternate carrier; install; observe whether a prompt appears; open a mapped file and watch for the process. Diff the gate's capability list against the runtime's spawn paths.
+**Rule.** A consent gate is only as complete as its enumeration of capability carriers.
+**Why it is a new general method.** Recorded plugin entries execute at install time and are gated there; this execution is deferred to file-open, past both the scanner and the prompt.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1149 - THE CREDENTIAL IS CONCATENATED ONTO `redirect_uri`, SO A `#` IN THAT URI SWALLOWS IT INTO THE FRAGMENT — FRAGMENTS SURVIVE EVERY 302, AND AN IN-PRODUCT "DOOR" DELIVERS IT TO THE ATTACKER (37signals Launchpad, HackerOne #4211547)
+
+**Source:** https://hackerone.com/reports/4211547 (disclosed 2026-12-13, reporter matty69v, program severity Medium 6.8; body read via the ajaysenr mirror; read 2026-12-14). Full entry at §INTAKE-2026-12-14/07.
+**Also known as:** string-concatenated redirect; fragment capture; the `?` after `#` is not a query; post-2FA bearer.
+**Mechanism.** `/authenticate?product=bc3&redirect_uri=<URL>` appends `?sig=`/`&sig=` by string concatenation: `redirect_uri=/projects#h1frag` becomes `/projects#h1frag?sig=…`, so the bearer identity `sig` lands inside the fragment. `GET /session/create?sig=<sig>` mints `_bc3_session`; `/identity/edit` shows the victim's email and allows an email change without a password → password reset → identity takeover. Delivery: `redirect_uri` may be any path on `*.basecamp.com`, and the attacker's own free account provides (a) `/session/launch?sig=<attacker>&proceed_to=<same-host path>` and (b) a Door (`/buckets/:id/dock/doors/:id`) that 302s to any `https` URL — the browser carries the fragment to the attacker origin, where `location.hash` is read. With TOTP on, the `sig` is emitted at `/authentication/completed_verification`, i.e. after the second factor.
+**Detection signal.** SSO endpoints taking `redirect_uri`/`return_to`/`continue`/`next`; a `Location` that appends a token by concatenation; wildcard/any-path allowlists; same-domain redirectors you can create yourself (share, preview, webhook test, tracking, "launch"); client routers reading `location.hash`.
+**Impact.** Victim signs in on the real domain (2FA included) → attacker reads the sig from the fragment → session as the victim → email change → password reset → ATO of the identity and every account under it.
+**Transferable test.** Submit `redirect_uri=<allowed path>%23marker` and read the final `Location`: token after `#` = fragment capture. Replay the token at the consuming endpoint from a clean jar. Find one self-service same-domain redirector and follow the chain in a browser, recording `location.hash`.
+**Rule.** A redirect target is a URL, not a string — concatenating a credential onto it lets any `#` in your value move the credential into the fragment, and fragments survive every redirect.
+**Why it is a new general method.** The recorded Snapchat entry is a deliberate implicit-flow fragment token delivered via uploaded content; here the token is meant to be a query param, is captured by concatenation, and is delivered by an in-product 302 — and is minted after TOTP, which is what makes it a 2FA bypass.
+**Reproduced by us:** no — UNVERIFIED (reporter's traces and machine-checked JSON quoted).
+
+
+## §17 additions — knowledge-intake 2026-12-14 (pass 33): 5 new general methods (§17.1150–§17.1154)
+
+### §17.1150 - THE WRAPPER ASKS "IS THIS AN IMAGE?" AND THE CLI DECIDES WHAT THE BYTES MEAN: A NON-IMAGE IS A LIST OF PATHS, SO THE OCR TEXT YOU GET BACK IS OTHER FILES' CONTENT (Apache Tika CVE-2026-149058)
+
+**Source:** https://github.com/advisories/GHSA-9ch6-9r4q-99jp (CVE-2026-149058, CWE-73; Tika 1.7–3.3.3, 4.0.0-alpha-1–4.2.0; fixed 3.4.0/4.3.0) + the vendor row on https://tika.apache.org/security.html (read 2026-12-14). Full entry at §INTAKE-2026-12-14/08.
+**Also known as:** type-confusion between wrapper and delegated CLI; the tool's input grammar; extractor output as exfil channel.
+**Mechanism.** Tika decided the file was an image and passed it to tesseract, which "treats input it does not recognize as an image as a list of image file paths and runs OCR on each" — so an attacker "can obtain the recognized text of other image files readable by the Tika process, and to learn whether a given path exists, via a crafted file that is not an image", and "the crafted file may be embedded in another document".
+**Detection signal.** Upload→extract-text/thumbnail/preview/OCR features; tesseract, ffmpeg, exiftool, ImageMagick, ghostscript on the app host; a type gate keyed on extension/declared MIME that then hands the same bytes to the CLI.
+**Impact.** File the wrapper calls an image → lines of absolute paths → each OCR'd → the response body IS the text of files you could not read (scans, KYC, screenshots) plus a path-existence oracle.
+**Transferable test.** `list.png` containing `/etc/hostname\n<known uploaded image path>`, uploaded as image/png to the extract endpoint; control with a real image; repeat with the same bytes as `word/media/image1.png` in a DOCX.
+**Rule.** The wrapper's type test and the CLI's parser are two different programs; validate what the CLI will interpret, not what the wrapper thinks it received.
+**Why it is a new general method.** Recorded media-pipeline entries exploit the tool's code with attacker fields; here the tool behaves as documented — the miss is that the wrapper validated a type whose interpretation it does not own.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1151 - "CLIENT AUTH REQUIRED" IS A CLAIM ABOUT CONFIGURATION: WITHOUT `--secure` THE LISTENER ASKS FOR NO CERTIFICATE, AND WITHOUT A READABLE TRUST COLLECTION IT VALIDATES AGAINST THE JVM DEFAULT STORE (EVERY PUBLIC CA) (Apache Tika CVE-2026-148997 + CVE-2026-149049)
+
+**Source:** https://github.com/advisories/GHSA-3rj6-v66v-chhh (CVE-2026-148997, CWE-306) and https://github.com/advisories/GHSA-wh8h-fw8j-rr9m (CVE-2026-149049, CWE-295), with the vendor rows at https://tika.apache.org/security.html (read 2026-12-14). Full entry at §INTAKE-2026-12-14/09.
+**Also known as:** security flag without its dependency; fail-open startup; trust-domain substitution.
+**Mechanism.** tika-grpc "allows a client with network access to call the gRPC service without a client certificate via a server started with `--client-auth-required` but without a readable `--trust-cert-collection` file, or with `--client-auth-required` but without `--secure`". tika-server separately accepts "a client holding a certificate issued by any public certificate authority" when `clientAuthenticationRequired` is true and the trust store is missing/incomplete — "the server started and validated client certificates against the JVM's default trust store". Both start normally.
+**Detection signal.** Management/gRPC ports the operator believes are mTLS-only; flags or Helm values naming `client-auth-required`, `clientAuthenticationRequired`, `--secure`, `client_ca_file`, `trust_ca`; charts that set the requirement but leave the CA empty; plaintext HTTP/2 answered on the same port.
+**Impact.** No credential → call the "authenticated" parser (XXE via XFA, the path-list read of §17.1150, unbounded `/rmeta`) → file read/SSRF from a certificate-gated internal service.
+**Transferable test.** Three handshakes against the mTLS-only service: no client cert; self-signed; a client cert chained to a public CA you control. Record which complete and which calls succeed.
+**Rule.** An omitted companion flag turns a security requirement into nothing while the server still starts — the accepted chain, not the documented intention, is the control.
+**Why it is a new general method.** Recorded TLS entries (30542/30561/30844) are client-side or per-host trust inheritance where TLS still happens; here one variant is not TLS at all and the other substitutes public roots for a private CA, i.e. an attacker-mintable credential.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1152 - THE CERTIFICATE PROVES THE CLASS, THE REQUEST NAMES THE OBJECT: ANY VALID SENSOR CERTIFICATE ENUMERATES, MODIFIES AND DELETES EVERY OTHER CLUSTER — AND REWRITES THE COLLECTIONS THAT SCOPE DETECTION (StackRox / RHACS CVE-2026-101124)
+
+**Source:** https://github.com/advisories/GHSA-9wf3-m58f-c256 (CVE-2026-101124, CWE-863, 7.8 AV:L/AC:L/PR:L; Red Hat Bugzilla 2542328 is login-walled and access.redhat.com renders only navigation — both recorded as measured negatives; read 2026-12-14). Full entry at §INTAKE-2026-12-14/10.
+**Also known as:** BOLA in a mTLS control plane; agent-class credential; security-control tampering as the escalation.
+**Mechanism.** "The Central Clusters and Collection gRPC services authorize any valid sensor service certificate for sensitive methods, including cluster update and deletion, without binding the request to the cluster identity in the certificate", so "a remote attacker who obtains a sensor certificate or init bundle from one secured cluster can enumerate, modify, or delete other clusters managed by the same Central instance, and can change collections used for policy and vulnerability report scoping."
+**Detection signal.** Control planes whose RPCs take `cluster_id`/`tenant_id`/`org_id`; one CA for every agent; init bundles or join tokens in Helm values, CI variables, Git; roles named `sensor`/`collector`/`agent`; `collection`/`scope`/`filter` objects that gate detections or reports.
+**Impact.** One spoke's cert/bundle → hub-wide admin over every cluster → policy and vuln-report scoping silently narrowed to exclude the namespaces you will use (detection evasion before the real attack).
+**Transferable test.** With the lowest-privilege agent credential you can obtain, call each List/Get/Update/Delete with no id, your id, and a victim id; then check whether your credential can edit the scope/collection objects.
+**Rule.** mTLS authenticates the class of caller; the object named in the request needs its own check — and "collection"/"scope" objects are authorization objects in disguise.
+**Why it is a new general method.** Recorded mTLS entries are TLS-layer trust problems and recorded BOLA entries are HTTP APIs with an object id; this is the missing middle — service-to-service authn that succeeds with object binding simply absent, aimed at the detection pipeline itself.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1153 - A FILE POLICY HAS A WHERE-AXIS AND A WHAT-AXIS: JCE PROFILES NAMED THE FOLDERS **AND** THE TYPES, THE TYPES WERE CHECKED EVERYWHERE, THE FOLDERS NOWHERE — AND SAME-NAME UPLOAD REPLACED THE EXISTING FILE (JCE CVE-2026-141963)
+
+**Source:** https://github.com/advisories/GHSA-jjcp-2p26-gm8g (CVE-2026-141963, CWE-22, high; JCE 2.9.90–2.9.99.16, 3.0.0–3.0.7; fixed 2.9.99.17/3.0.8) + vendor release note https://www.joomlacontenteditor.net/news (2026-12-14, "CVSS 4.0: 7.0 High"). Full entry at §INTAKE-2026-12-14/11.
+**Also known as:** unenforced directory confinement; overwrite-by-same-name; Publisher-grade write primitive.
+**Mechanism.** "The JCE filesystem … did not check that requested paths are inside the directories set in the user's JCE profile, allowing an authenticated user with filesystem access to rename, delete, overwrite and upload files of the allowed types anywhere under the site root." The vendor: "The filesystem did not always keep users inside those folders" and the fix makes "an upload with the same name as an existing file … a unique name, instead of replacing the existing file."
+**Detection signal.** CMS editors with per-group directory profiles and an "Allowed file extensions" list beside a "File Directory Path"; JSON file APIs taking `dir`/`path`/`folder`/`name`/`new_name`; rename/move/copy/delete exposed to low-privilege roles; an "overwrite existing" upload policy; front-end editor profiles enabled for Authors.
+**Impact.** Low-priv (Publisher+) account → write/replace an allowed-type file anywhere under docroot → replace a site-wide `.js`/`.css` = stored XSS for every visitor incl. admins; where an executable type is permitted, RCE as the web user; plus destructive cross-user rename/delete.
+**Transferable test.** Five verbs × two axes: keep the extension legal and move the directory, then keep the directory legal and change the extension; finally upload with the exact name of an existing site asset and diff the bytes.
+**Rule.** Test the where-axis and the what-axis independently — implementations enforce the type they thought about and forget the directory they promised.
+**Why it is a new general method.** Recorded upload entries are extension-bypass or filename-sanitisation problems; here the extension gate works perfectly and the confinement is absent, so an allowlist-only review of the feature would have cleared it.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1154 - A CREATE REQUEST IS A WRITE INTO THE PARENT IT NAMES: THE ATTACH ENDPOINT AUTHORIZED THE OBJECT YOU BROUGHT AND NEVER THE NOTEBOOK/PAGE YOU ATTACHED IT TO (engineering collaboration platform, Ashour0x, 2026-12-14)
+
+**Source:** https://medium.com/@ashour2j83/i-couldnt-access-the-notebook-but-i-could-still-modify-it-cf6d36b5dc11 (2026-12-14; reporter's two-account reproduction + fix/retest; read 2026-12-14). Full entry at §INTAKE-2026-12-14/12.
+**Also known as:** parent-id authorization miss; reference-carrying create; cross-tenant content substitution.
+**Mechanism.** `POST /api/datasets/new` takes `notebook`, `pages[]` and `s3_pointers[]` from the client. The victim's read routes refuse the caller (`/api/notebook/{id}/info` → 404, `/api/page/{id}/info` → 403), but the create returned `201 Created` for a notebook the caller had no membership in; as the owner, the page's Pagestate then listed the new dataset in `datasets[]` and `selectedDataset` pointed at it. Authn was present (no token → 401); object-level authz on the parent was not.
+**Detection signal.** Create/attach bodies carrying parent ids (`notebook`, `project_id`, `page_id`, `workspace_id`, `folder_id`, `board_id`); two-step signed-upload-then-register flows; parents that 403/404 elsewhere (the differential); `selected`/`active`/`default` pointers the create can move.
+**Impact.** Any self-registered account → attacker content stored inside a private workspace and made the page's ACTIVE data → content substitution on a page the victim trusts (stored XSS if the renderer handles markup/URLs), repeatable across every page.
+**Transferable test.** Two accounts; harvest the victim's parent ids from its own normal responses; POST the create with those ids and your payload key; switch back to the victim and prove the object is listed AND selected. Record the no-token 401 as the authentication baseline.
+**Rule.** Authorize the parent, not only the payload — and check whether the parent has a "selected/active" pointer the create can move.
+**Why it is a new general method.** Recorded re-parenting entries obtain READ access into a record you own; the recorded relocation entries copy an object and drop its ACL; here a stranger creates a NEW object inside the victim's container and changes what it renders.
+**Reproduced by us:** no — UNVERIFIED.

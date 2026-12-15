@@ -46,6 +46,10 @@ for ph in coverage recon hunt chain validate; do
   agent=$(tail -n +"${START_LINE:-1}" "$SUP" 2>/dev/null | grep -m1 -E "\[agent\] ${ph}" | sed -E 's/.*\[agent\] *//' || true)
   if [ -n "$line" ]; then
     STAGE_TABLE="${STAGE_TABLE}  ${ph}: FIRED  ${agent}"
+    if [ "$ph" = "validate" ]; then
+      vst=$(python3 -c "import json;d=json.load(open('$ST/loop/stage-status.json'));print(d.get('stages',{}).get('validate',{}).get('status',''))" 2>/dev/null || true)
+      [ -n "$vst" ] && STAGE_TABLE="${STAGE_TABLE} [stage=$vst]"
+    fi
   else
     STAGE_TABLE="${STAGE_TABLE}  ${ph}: (not yet this pass)"
   fi

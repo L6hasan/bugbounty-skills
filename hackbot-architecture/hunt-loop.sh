@@ -27,7 +27,7 @@ export PATH="/root/.hermes/hermes-agent/.hermes/bin:/root/go/bin:/usr/local/bin:
 gct(){ local n; n=$(grep -c "$@" 2>/dev/null); printf '%s' "${n:-0}"; }
 
 
-TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,probes,recon,hunt,chain,validate"; DRY=0
+TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10"; DRY=0
 
 # ---- P0 SAFETY: operator stop switch (fail closed, never auto-resume) ----
 STOP_FILE="${HUNT_STOP_FILE:-/root/state/STOP}"
@@ -152,30 +152,100 @@ $([ -f "$STATE/OBJECTIVE.md" ] && { echo "OPERATOR OBJECTIVE (BINDING — read $
 RULES
 }
 
-probe_opencode(){ timeout 150 opencode run "Reply with exactly: OC_OK" >/dev/null 2>&1; }
-probe_commandcode(){ timeout 45 commandcode -p 'ping' --max-turns 1 >/dev/null 2>&1; }
-probe_hermes(){ timeout 120 hermes -z "Reply with exactly: HB_OK" --yolo >/dev/null 2>&1; }
+probe_opencode(){ command -v opencode >/dev/null 2>&1 || return 1; timeout 150 opencode run "Reply with exactly: OC_OK" >/dev/null 2>&1; }
+probe_commandcode(){ command -v commandcode >/dev/null 2>&1 || return 1; timeout 45 commandcode -p 'ping' --max-turns 1 >/dev/null 2>&1; }
+probe_hermes(){ command -v hermes >/dev/null 2>&1 || return 1; timeout 120 hermes -z "Reply with exactly: HB_OK" --yolo >/dev/null 2>&1; }
 run_hermes(){ timeout 2400 hermes -z "$(cat "$1")" --yolo >> "$LOG" 2>&1; }   # H28 FIX: do NOT pin "-m commandcode/deepseek/deepseek-v4-flash --provider commandcode" (404s: "Beam 1.0 free period ended"); config.yaml default already = deepseek/deepseek-v4-flash @ commandcode
 run_opencode(){ timeout 2400 opencode run "$(cat "$1")" -f "$LEADS" -f "$SKILL_CORE" >> "$LOG" 2>&1; }
 run_commandcode(){ timeout 2400 commandcode -p "$(cat "$1")" --tools-all --permission-mode yolo --max-turns "${2:-80}" >> "$LOG" 2>&1; }
 
 run_stage(){
   stop_check # run_stage <recon|hunt|chain|validate> <prompt-file> [turns]
-  local stage="$1" pf="$2" turns="${3:-60}"
+  local stage="$1" pf="$2" turns="${3:-60}" rc=0
+  if [ -n "${HUNT_NO_AGENT:-}" ]; then
+    log "   [agent] $stage = DISABLED (HUNT_NO_AGENT) — failing closed"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name "$stage" --status FAILED --detail "no agent available (HUNT_NO_AGENT)" >/dev/null 2>&1
+    return 1
+  fi
   case "$stage" in
     recon|hunt)
-      if probe_hermes; then log "   [agent] $stage = hermes"; run_hermes "$pf" "$turns"
-      elif probe_opencode; then log "   [agent] $stage = opencode (hermes probe failed)"; run_opencode "$pf"
-      else log "   [agent] $stage = NO AGENT AVAILABLE"; return 1; fi ;;
+      if probe_hermes; then log "   [agent] $stage = hermes"; run_hermes "$pf" "$turns" || rc=$?
+      elif probe_opencode; then log "   [agent] $stage = opencode (hermes probe failed)"; run_opencode "$pf" || rc=$?
+      else log "   [agent] $stage = NO AGENT AVAILABLE"; rc=1; fi ;;
     chain|validate)
-      if probe_opencode; then log "   [agent] $stage = opencode"; run_opencode "$pf"
-      elif probe_commandcode; then log "   [agent] $stage = commandcode (opencode probe failed)"; run_commandcode "$pf" "$turns"
-      elif probe_hermes; then log "   [agent] $stage = hermes (fallback)"; run_hermes "$pf" "$turns"
-      else log "   [agent] $stage = NO AGENT AVAILABLE"; return 1; fi ;;
+      if probe_opencode; then log "   [agent] $stage = opencode"; run_opencode "$pf" || rc=$?
+      elif probe_commandcode; then log "   [agent] $stage = commandcode (opencode probe failed)"; run_commandcode "$pf" "$turns" || rc=$?
+      elif probe_hermes; then log "   [agent] $stage = hermes (fallback)"; run_hermes "$pf" "$turns" || rc=$?
+      else log "   [agent] $stage = NO AGENT AVAILABLE"; rc=1; fi ;;
   esac
+  if [ "$rc" -eq 0 ]; then
+    # L8.2: validation success is NEVER recorded from the agent rc; phase_validate writes the
+    # authoritative status after gate + reconciliation accounting.
+    if [ "$stage" != "validate" ]; then
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name "$stage" --status OK --detail "agent stage returned 0" >/dev/null 2>&1
+    fi
+  else
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name "$stage" --status FAILED --detail "agent stage rc=$rc" >/dev/null 2>&1
+  fi
+  return "$rc"
 }
 
-phase_coverage(){ log "=== PHASE coverage ($SLUG) ==="; python3 "$HA/mk-coverage-generic.py" --slug "$SLUG" --next 15 ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} >>"$LOG" 2>&1; log "   rc=$?"; }
+phase_coverage(){
+  log "=== PHASE coverage ($SLUG) ==="
+  local rc=0
+  python3 "$HA/mk-coverage-generic.py" --slug "$SLUG" --next 15 ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} >>"$LOG" 2>&1 || rc=$?
+  log "   rc=$rc"
+  local detail
+  if ! detail=$(python3 - "$LOOPD/coverage.tsv" "$LOOPD/next-cells.txt" "$rc" <<'PY'
+import os, sys
+cov, nxt, rc = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def fail(msg):
+    print("FAILED: " + msg); sys.exit(1)
+if rc not in (0, 2):
+    fail(f"coverage generator rc={rc}")
+if not os.path.isfile(cov):
+    fail("coverage evidence missing: coverage.tsv")
+lines = [l for l in open(cov, encoding="utf-8", errors="replace").read().splitlines() if l.strip()]
+if not lines:
+    fail("coverage evidence empty/missing header")
+rows = 0; bad = 0; untested = 0
+statuses = set()
+for i, l in enumerate(lines, 1):
+    p = l.split("\t")
+    if i == 1 and l.startswith("host\t"):
+        if len(p) < 5:
+            bad += 1
+        continue
+    if len(p) < 4:
+        bad += 1; continue
+    rows += 1
+    st = p[4] if len(p) > 4 else ""
+    statuses.add(st)
+    if st in ("UNTESTED", "TESTING"):
+        untested += 1
+if bad:
+    fail(f"coverage evidence malformed rows={bad}")
+if rc == 2:
+    if not os.path.isfile(nxt) or not open(nxt, errors="replace").read().strip():
+        fail("partial coverage rc=2 but next-cells.txt missing/empty")
+    if untested == 0:
+        fail("partial coverage rc=2 but no UNTESTED/TESTING rows found")
+    print(f"PARTIAL untested={untested} rows={rows} (next cells written)")
+else:
+    if untested:
+        # rc=0 with untested rows is inconsistent evidence; require explicit partial signal
+        fail(f"rc=0 but inventory still has untested={untested}")
+    print(f"COMPLETE rows={rows}")
+PY
+  ); then
+    log "   ERROR: coverage failed/incomplete — $detail"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name coverage --status FAILED --detail "$detail" >/dev/null 2>&1
+    return 1
+  fi
+  log "   coverage: $detail"
+  python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name coverage --status COMPLETED --detail "$detail" >/dev/null 2>&1
+  return 0
+}
 
 # ---------------------------------------------------------------------------
 # PHASE probes (DETERMINISTIC — no LLM).
@@ -190,7 +260,8 @@ phase_probes(){
   log "=== PHASE probes (deterministic: reflection + stored) ==="
   [ "$DRY" = 1 ] && { log "   (dry-run: skipping probes)"; return 0; }
   local pdb="$LOOPD/probes"; mkdir -p "$pdb"
-  local n=0 cand=0
+  local n=0 cand=0 attempted=0 completed=0 failed=0 blocked=0 skipped=0 fails=""
+  local rc=0
 
   # 1. REFLECTION — every captured URL that already carries a query string.
   if [ -s "$SURF/urls.txt" ]; then
@@ -200,9 +271,18 @@ phase_probes(){
       case "$u" in *\?*=*) ;; *) continue;; esac      # needs ?k=v
       case "$u" in *js|*css|*png|*jpg|*svg|*woff*) continue;; esac
       local key; key=$(printf '%s' "$u" | sed -E 's#^https?://##; s#[^a-zA-Z0-9]#_#g' | cut -c1-110)
+      local rrc=0 v=0
+      attempted=$((attempted+1))
       timeout 180 python3 "$HA/reflect_probe.py" --url "$u" --delay "${PROBE_DELAY:-3}" \
-        --max-requests 60 --out "$pdb/refl-$key.json" >>"$LOG" 2>&1
-      local v; v=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if str(r.get('verdict','')).startswith('CANDIDATE')))" "$pdb/refl-$key.json" 2>/dev/null || echo 0)
+        --max-requests 60 --out "$pdb/refl-$key.json" >>"$LOG" 2>&1 || rrc=$?
+      if [ "$rrc" -ne 0 ]; then
+        failed=$((failed+1)); fails="${fails}reflect_rc_${rrc} "; log "   probe FAILED: reflect_probe rc=$rrc -> $u"
+      elif ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,list)" "$pdb/refl-$key.json" >/dev/null 2>&1; then
+        failed=$((failed+1)); fails="${fails}reflect_result_missing_or_malformed "; log "   probe FAILED: reflect result missing/malformed -> $u"
+      else
+        completed=$((completed+1))
+        v=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if str(r.get('verdict','')).startswith('CANDIDATE')))" "$pdb/refl-$key.json" 2>/dev/null || echo 0)
+      fi
       n=$((n+1)); cand=$((cand+v))
       [ "$v" -gt 0 ] && log "   REFLECTION CANDIDATE x$v -> $u"
       # seed the matrix so the agent inherits the verdict instead of re-guessing
@@ -216,13 +296,22 @@ phase_probes(){
   local rec="$STATE/probe-recipe.json"
   if [ -f "$rec" ]; then
     if [ -f "$STATE/.probe-write-authorised" ]; then
+      local src=0 sv=0
+      attempted=$((attempted+1))
       timeout 300 python3 "$HA/stored_probe.py" --recipe "$rec" --authorised \
-        --delay "${PROBE_DELAY:-3}" --out "$pdb/stored.json" >>"$LOG" 2>&1
-      local sv; sv=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d['results'] if r['verdict']=='STORED_CANDIDATE'))" "$pdb/stored.json" 2>/dev/null || echo 0)
-      cand=$((cand+sv))
-      [ "$sv" -gt 0 ] && log "   STORED CANDIDATE x$sv"
+        --delay "${PROBE_DELAY:-3}" --out "$pdb/stored.json" >>"$LOG" 2>&1 || src=$?
+      if [ "$src" -ne 0 ]; then
+        failed=$((failed+1)); fails="${fails}stored_rc_${src} "; log "   probe FAILED: stored_probe rc=$src"
+      elif ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,dict) and isinstance(d.get('results'),list)" "$pdb/stored.json" >/dev/null 2>&1; then
+        failed=$((failed+1)); fails="${fails}stored_result_missing_or_malformed "; log "   probe FAILED: stored result missing/malformed"
+      else
+        completed=$((completed+1))
+        sv=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d['results'] if r['verdict']=='STORED_CANDIDATE'))" "$pdb/stored.json" 2>/dev/null || echo 0)
+        cand=$((cand+sv))
+        [ "$sv" -gt 0 ] && log "   STORED CANDIDATE x$sv"
+      fi
     else
-      log "   stored recipe present but no $STATE/.probe-write-authorised marker — skipping write path"
+      skipped=$((skipped+1)); log "   stored recipe present but no $STATE/.probe-write-authorised marker — skipping write path"
     fi
   fi
 
@@ -231,7 +320,14 @@ phase_probes(){
   #    keyword-grep. Every pair emitted here is a VERIFY lead, not a finding.
   local JSD="$STATE/evidence/jsdeep"
   if [ -d "$JSD" ] && ls "$JSD"/*.js >/dev/null 2>&1; then
-    timeout 300 python3 "$HA/dom_sink_scan.py" --js-dir "$JSD" --out "$pdb/domsinks.json" >>"$LOG" 2>&1
+    local drc=0
+    attempted=$((attempted+1))
+    timeout 300 python3 "$HA/dom_sink_scan.py" --js-dir "$JSD" --out "$pdb/domsinks.json" >>"$LOG" 2>&1 || drc=$?
+    if [ "$drc" -ne 0 ] || ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,list)" "$pdb/domsinks.json" >/dev/null 2>&1; then
+      failed=$((failed+1)); fails="${fails}domsink_rc_${drc}_or_bad_output "; log "   probe FAILED: dom_sink_scan rc=$drc or missing/malformed output"
+      local live=0 tainted=0
+    else
+      completed=$((completed+1))
     local live tainted
     live=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r['verdict']=='CONCAT_LIVE_PAIR'))" "$pdb/domsinks.json" 2>/dev/null || echo 0)
     tainted=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r['verdict']=='TAINTED_SINK_PAIR'))" "$pdb/domsinks.json" 2>/dev/null || echo 0)
@@ -251,14 +347,24 @@ for r in pairs:
         open(sys.argv[2], "a").write(json.dumps(line) + "\n")
 PY
     [ "$live" -gt 0 ] && log "   seeded $live DOM concat-live pair(s) into $LEADS"
+    fi
   fi
 
   # 4. INJECTABLE TUPLES -> deterministic injection suite (SQLi/SSRF/SSTI/cmdi/NoSQL/LDAP).
   #    This is the recon->injection handover: tuples carry endpoint+method+carrier+param+sample,
   #    so the suite never restarts from guesswork.
+  local trc=0
+  attempted=$((attempted+1))
   python3 "$HA/mk_injectable_tuples.py" --urls "$SURF/urls.txt" --params "$SURF/params.txt" \
-    ${HOSTS_TXT:+--allow "$HOSTS_TXT"} --out "$pdb/injectable-tuples.jsonl" >>"$LOG" 2>&1
-  if [ -s "$pdb/injectable-tuples.jsonl" ]; then
+    ${HOSTS_TXT:+--allow "$HOSTS_TXT"} --out "$pdb/injectable-tuples.jsonl" >>"$LOG" 2>&1 || trc=$?
+  if [ "$trc" -ne 0 ]; then
+    failed=$((failed+1)); fails="${fails}tuples_rc_${trc} "; log "   probe FAILED: mk_injectable_tuples rc=$trc"
+  elif [ -f "$pdb/injectable-tuples.jsonl" ] && ! python3 -c "import json,sys; [json.loads(l) for l in open(sys.argv[1]) if l.strip()]" "$pdb/injectable-tuples.jsonl" >/dev/null 2>&1; then
+    failed=$((failed+1)); fails="${fails}tuples_malformed "; log "   probe FAILED: injectable-tuples.jsonl malformed"
+  else
+    completed=$((completed+1))
+  fi
+  if [ "$trc" -eq 0 ] && [ -s "$pdb/injectable-tuples.jsonl" ]; then
     local injflags="" ooburl=""
     [ "${PROBE_TIME:-0}" = "1" ] && injflags="--time"
     if [ "${PROBE_OOB:-1}" = "1" ]; then
@@ -270,20 +376,47 @@ PY
         log "   OOB collector started on $ooburl (self-hosted, loopback)"
       fi
     fi
+    if [ ! -f "$STATE/.probe-write-authorised" ]; then
+      skipped=$((skipped+1)); log "   injection suite: skipped (suite issues POST families e.g. nosqli; requires $STATE/.probe-write-authorised)"
+    else
+    local irc=0 ic=0
+    attempted=$((attempted+1))
     timeout 1200 python3 "$HA/run_injection_suite.py" --tuples "$pdb/injectable-tuples.jsonl" \
       --out "$pdb/injection.json" --leads "$LEADS" --max-tuples "${PROBE_INJ_MAX:-5}" \
-      --delay "${PROBE_DELAY:-2}" ${ooburl:+--collector "$ooburl"} $injflags >>"$LOG" 2>&1
-    local ic; ic=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r.get('verdict')=='CANDIDATE'))" "$pdb/injection.json" 2>/dev/null || echo 0)
-    cand=$((cand+ic))
-    log "   injection suite: $(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$pdb/injection.json" 2>/dev/null || echo 0) module run(s), $ic candidate(s)"
+      --delay "${PROBE_DELAY:-2}" ${ooburl:+--collector "$ooburl"} $injflags >>"$LOG" 2>&1 || irc=$?
+    if [ "$irc" -ne 0 ]; then
+      failed=$((failed+1)); fails="${fails}injection_suite_rc_${irc} "; log "   probe FAILED: run_injection_suite rc=$irc"
+    elif ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,list)" "$pdb/injection.json" >/dev/null 2>&1; then
+      failed=$((failed+1)); fails="${fails}injection_result_missing_or_malformed "; log "   probe FAILED: injection.json missing/malformed"
+    else
+      completed=$((completed+1))
+      ic=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sum(1 for r in d if r.get('verdict')=='CANDIDATE'))" "$pdb/injection.json" 2>/dev/null || echo 0)
+      cand=$((cand+ic))
+      log "   injection suite: $(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$pdb/injection.json" 2>/dev/null || echo 0) module run(s), $ic candidate(s)"
+    fi
+    fi
   fi
 
-  # R03 technology fingerprint (routes known-CVE work; safe no-op when unreachable)
+  # R03 technology fingerprint — failure is VISIBLE (no silent || true)
+  local fp_rc=0 fpn=0
   timeout 180 python3 "$HA/tech_fingerprint.py" --url "http://$TARGET/" --no-path-probe \
-    --out "$pdb/fingerprint.json" >>"$LOG" 2>&1 || true
-  if [ -s "$pdb/fingerprint.json" ]; then
-    log "   fingerprint: $(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1])).get('components',[])))" "$pdb/fingerprint.json" 2>/dev/null || echo 0) component(s)"
+    --out "$pdb/fingerprint.json" >>"$LOG" 2>&1 || fp_rc=$?
+  if [ "$fp_rc" -ne 0 ] || [ ! -s "$pdb/fingerprint.json" ]; then
+    log "   fingerprint: FAILED (rc=$fp_rc) — see $LOG"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name fingerprint --status FAILED --detail "rc=$fp_rc" >/dev/null 2>&1
+  else
+    fpn=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1])).get('components',[])))" "$pdb/fingerprint.json" 2>/dev/null || echo 0)
+    log "   fingerprint: $fpn component(s)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name fingerprint --status OK --detail "$fpn components" >/dev/null 2>&1
   fi
+
+  # L1 -> L0 handoff: normalized + deduped + scope-filtered inventory, then specialist assignments
+  python3 "$HA/l0l1.py" inventory --loopd "$LOOPD" --urls "$SURF/urls.txt" \
+    --params "$SURF/params.txt" --tuples "$pdb/injectable-tuples.jsonl" \
+    --fingerprint "$pdb/fingerprint.json" ${HOSTS_TXT:+--allow "$HOSTS_TXT"} \
+    --target "$TARGET" --out "$LOOPD/recon-inventory.json" >>"$LOG" 2>&1 || log "   inventory: FAILED"
+  python3 "$HA/l0l1.py" assign --loopd "$LOOPD" --inventory "$LOOPD/recon-inventory.json" \
+    --target "$TARGET" --slug "$SLUG" --ledger >>"$LOG" 2>&1 || log "   assign: FAILED"
 
   # R02 provenance: every tuple records WHERE it was discovered (urls / js / crossjoin)
   if [ -s "$pdb/injectable-tuples.jsonl" ]; then
@@ -321,7 +454,9 @@ PROV
     local ac; ac=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('candidates',0))" "$pdb/authz.json" 2>/dev/null || echo 0)
     cand=$((cand+ac))
     log "   authz: $ac candidate(s)"
-    if python3 -c "import json,sys;c=json.load(open(sys.argv[1]));sys.exit(0 if c.get('race_vuln_endpoint') else 1)" "$ACFG" 2>/dev/null; then
+    if [ ! -f "$STATE/.probe-write-authorised" ]; then
+      log "   race: skipped (POST probes require $STATE/.probe-write-authorised)"
+    elif python3 -c "import json,sys;c=json.load(open(sys.argv[1]));sys.exit(0 if c.get('race_vuln_endpoint') else 1)" "$ACFG" 2>/dev/null; then
       timeout 300 python3 "$HA/race_probe.py" --config "$ACFG" --i-authorise --out "$pdb/race.json" >>"$LOG" 2>&1
       local rc_; rc_=$(python3 -c "import json,sys;print('yes' if json.load(open(sys.argv[1]))['verdict']=='CANDIDATE' else 'no')" "$pdb/race.json" 2>/dev/null || echo no)
       [ "$rc_" = "yes" ] && { cand=$((cand+1)); log "   race: CANDIDATE (double-spend demonstrated)"; }
@@ -354,14 +489,13 @@ PROV
 phase_surface(){
   log "=== PHASE surface-sweep ($TARGET) ==="
   if [ "$DRY" = 1 ]; then log "   (dry-run: skipping network sweep)"; return 0; fi
-  bash "$HA/surface-sweep.sh" "$TARGET" --slug "$SLUG" ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} >>"$LOG" 2>&1
-  local rc=$?
+  local rc=0
+  bash "$HA/surface-sweep.sh" "$TARGET" --slug "$SLUG" ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} >>"$LOG" 2>&1 || rc=$?
   if [ "$rc" = 3 ]; then
-    # EDGE BLOCK (2026-11-18): the estate silently DROPs our packets, which looks like an outage.
-    # Running the agent stages now would burn the whole pass against a black hole AND add to the
-    # volume that caused the ban, so the pass ends here and block-watch.sh owns recovery detection.
+    # EDGE BLOCK: preserve BLOCKED semantics (never FAILED/SKIPPED/COMPLETED).
     : > "$LOOPD/.blocked"
-    log "   BLOCKED: estate unreachable (sweep rc=3) — skipping jsdeep + every agent stage this pass"
+    log "   BLOCKED: estate unreachable (sweep rc=3) — stage=BLOCKED, downstream agent stages skipped"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name surface --status BLOCKED --detail "edge block (sweep rc=3)" >/dev/null 2>&1
     if ! pgrep -f "block-watch.sh --slug $SLUG" >/dev/null 2>&1; then
       nohup bash "$HA/block-watch.sh" --slug "$SLUG" ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} \
         --interval 900 --max-interval 3600 --notify >>"$LOG" 2>&1 &
@@ -369,16 +503,141 @@ phase_surface(){
     fi
     return 3
   fi
-  [ "$rc" != 0 ] && log "   (sweep rc=$rc)"
+  if [ "$rc" != 0 ]; then
+    log "   ERROR: surface-sweep failed rc=$rc (unexpected)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name surface --status FAILED --detail "sweep rc=$rc" >/dev/null 2>&1
+    return 1
+  fi
   rm -f "$LOOPD/.blocked"
+  # Required surface evidence: urls.txt must exist and be well-formed; params.txt must exist and be well-formed.
+  local verr
+  if ! verr=$(python3 - "$SURF/urls.txt" "$SURF/params.txt" <<'PY'
+import os, re, sys
+u, p = sys.argv[1], sys.argv[2]
+if not os.path.isfile(u):
+    print("urls.txt missing after sweep rc=0"); sys.exit(1)
+urls = [l for l in open(u, encoding="utf-8", errors="replace").read().splitlines() if l.strip()]
+bad = [l for l in urls if not re.match(r"^https?://[^\s/]+", l)]
+if bad:
+    print(f"urls.txt malformed lines={len(bad)}"); sys.exit(1)
+if not os.path.isfile(p):
+    print("params.txt missing after sweep rc=0"); sys.exit(1)
+for l in open(p, encoding="utf-8", errors="replace").read().splitlines():
+    if l.strip() and not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,80}$", l.strip()):
+        print("params.txt malformed line"); sys.exit(1)
+print(f"urls={len(urls)}")
+PY
+  ); then
+    log "   ERROR: required surface evidence invalid — $verr (fail closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name surface --status FAILED --detail "evidence: $verr" >/dev/null 2>&1
+    return 1
+  fi
   log "=== PHASE jsdeep ($TARGET) ==="
-  python3 "$HA/jsdeep.py" --target "$TARGET" --slug "$SLUG" >>"$LOG" 2>&1 || log "   (jsdeep non-zero)"
+  local jrc=0
+  python3 "$HA/jsdeep.py" --target "$TARGET" --slug "$SLUG" >>"$LOG" 2>&1 || jrc=$?
+  if [ "$jrc" != 0 ]; then
+    log "   ERROR: jsdeep failed rc=$jrc"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name surface --status FAILED --detail "jsdeep rc=$jrc ($verr)" >/dev/null 2>&1
+    return 1
+  fi
+  log "   surface: COMPLETED $verr"
+  python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name surface --status COMPLETED --detail "$verr" >/dev/null 2>&1
+  return 0
+}
+
+phase_auth(){
+  log "=== PHASE auth (L5 authentication engine) ==="
+  if [ "$DRY" = 1 ]; then log "   (dry-run: skipping auth probe)"; return 0; fi
+  local asg="$LOOPD/assignments.jsonl" inv="$LOOPD/recon-inventory.json"
+  if [ ! -s "$asg" ] || [ ! -s "$inv" ]; then
+    log "   ERROR: missing assignments or inventory — refusing auth stage (no generic fallback)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status FAILED --detail "missing assignments/inventory" >/dev/null 2>&1
+    return 1
+  fi
+  if ! python3 -c "
+import json,sys; sys.path.insert(0, sys.argv[1]); import l0l1
+inv=json.load(open(sys.argv[2])); allow=inv.get('scope',{}).get('allowlist') or []
+if not allow and sys.argv[3]:
+    allow=[l.strip().lower() for l in open(sys.argv[3]) if l.strip()]
+s,e,a=l0l1.validate_inventory(inv, allow)
+sys.exit(1 if (e or not allow) else 0)" "$HA" "$inv" "${HOSTS_FILE:-}" >/dev/null 2>&1; then
+    log "   ERROR: recon-inventory failed validation — refusing auth stage"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status FAILED --detail "invalid recon-inventory" >/dev/null 2>&1
+    return 1
+  fi
+  local nah
+  if ! nah=$(python3 -c "import json,sys;print(sum(1 for l in open(sys.argv[1]) if l.strip() and json.loads(l).get('role')=='auth'))" "$asg" 2>/dev/null); then
+    log "   ERROR: malformed assignments.jsonl — refusing auth stage (fail closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status FAILED --detail "malformed assignments" >/dev/null 2>&1
+    return 1
+  fi
+  if [ "$nah" -eq 0 ]; then
+    log "   auth: no authentication assignments — recorded OK (nothing assigned)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status OK --detail "no auth assignments" >/dev/null 2>&1
+    return 0
+  fi
+  if [ ! -f "$STATE/.probe-write-authorised" ]; then
+    log "   ERROR: auth probe issues POST requests; missing $STATE/.probe-write-authorised (operator sign-off)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status FAILED --detail "write-authorisation marker missing" >/dev/null 2>&1
+    return 1
+  fi
+  local out="$LOOPD/auth-findings.json"
+  rm -f "$out" "$out.unassigned.json"
+  if python3 "$HA/auth_engine.py" probe --base "${AUTH_BASE:-http://$TARGET}" --evidence-prefix "$inv" --inventory "$inv" --out "$out" >>"$LOG" 2>&1; then
+    python3 - "$out" "$inv" "$HA" <<'PY' >>"$LOG" 2>&1
+import json, sys
+sys.path.insert(0, sys.argv[3]); import l0l1
+out, inv = sys.argv[1], sys.argv[2]
+_inv = json.load(open(inv))
+allow = _inv.get("scope", {}).get("allowlist") or []
+_s, _e, _acc = l0l1.validate_inventory(_inv, allow)
+paths = {e.get("path") for e in _acc}
+fs = json.load(open(out))
+a = [f for f in fs if f.get("endpoint") in paths]
+u = [f for f in fs if f.get("endpoint") not in paths]
+json.dump(a, open(out, "w"), indent=1)
+json.dump(u, open(out + ".unassigned.json", "w"), indent=1)
+print(f"[auth] assigned={len(a)} unassigned={len(u)}")
+PY
+    local nf; nf=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$out" 2>/dev/null || echo 0)
+    log "   auth: $nah assigned endpoint(s), $nf finding(s) -> $out"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status OK --detail "$nf findings" >/dev/null 2>&1
+    if EVGUARD_ALLOW_ISSUE=1 python3 "$HA/promote_auth.py" --loopd "$LOOPD" --base "${AUTH_BASE:-http://$TARGET}" \
+         --control-base "${AUTH_CONTROL_BASE:-}" --evguard-root "${EVGUARD_ROOT:-$STATE/evguard}" >>"$LOG" 2>&1; then
+      local np; np=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(f\"promoted={d['promoted_count']} rejected={len(d['rejected'])} dup={len(d['duplicates'])}\")" "$LOOPD/auth-promotion.json" 2>/dev/null || echo "promoted=?")
+      log "   promote: $np"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name promote --status OK --detail "$np" >/dev/null 2>&1
+    else
+      log "   ERROR: auth promotion failed (stage FAILED)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name promote --status FAILED --detail "promotion failed" >/dev/null 2>&1
+      return 1
+    fi
+  else
+    log "   ERROR: auth engine failed (stage FAILED)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name auth --status FAILED --detail "probe failed" >/dev/null 2>&1
+    return 1
+  fi
 }
 
 phase_recon(){
   log "=== PHASE recon (hermes) ==="
+  local inv="$LOOPD/recon-inventory.json"
+  if [ ! -s "$inv" ]; then
+    log "   ERROR: no recon-inventory.json — refusing to run recon without the inventory"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name recon --status FAILED --detail "missing inventory" >/dev/null 2>&1
+    return 1
+  fi
+  local invchk
+  if ! invchk=$(python3 "$HA/l0l1.py" validate --inventory "$inv" ${HOSTS_TXT:+--allow "$HOSTS_TXT"} 2>&1); then
+    log "   ERROR: inventory validation failed: $invchk"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name recon --status FAILED --detail "inventory invalid" >/dev/null 2>&1
+    return 1
+  fi
+  log "   inventory validated: $invchk"
   local p; p="$(common_rules)
 You are the RECON stage of a generic per-target loop. Working dir: $STATE.
+VALIDATED RECON INVENTORY (binding; $inv — consume these records, do not invent endpoints):
+$(python3 "$HA/l0l1.py" summary --inventory "$inv" ${HOSTS_TXT:+--allow "$HOSTS_TXT"} 2>/dev/null)
 Read: $SURF/* (ips, subdomains, httpx, headers, rootfiles, methods, dirs, urls, params, ports, js_urls)
 and $LOOPD/jsdeep-leads.json (AST + source-map harvest).
 Task: (1) list every NEW/changed host, endpoint, parameter, header anomaly, open port, fingerprint;
@@ -389,12 +648,25 @@ Cap 20 leads, most promising first. No intrusive tests here.
 $(routing_block)"
   printf '%s\n' "$p" > "$LOOPD/prompt-recon.txt"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage recon "$LOOPD/prompt-recon.txt" 60 || log "   (recon non-zero)"
+  run_stage recon "$LOOPD/prompt-recon.txt" 60 || { log "   (recon non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} recon"; return 1; }
 }
 
 phase_hunt(){
   log "=== PHASE hunt (hermes) ==="
+  if [ ! -s "$LOOPD/assignments.md" ]; then
+    log "   ERROR: no orchestrator assignments ($LOOPD/assignments.md) — refusing to run a generic hunt"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name hunt --status FAILED --detail "no assignments" >/dev/null 2>&1
+    return 1
+  fi
   local p; p="$(common_rules)
+ORCHESTRATOR ASSIGNMENTS (binding; also in $LOOPD/assignments.jsonl — work these first):
+$(cat "$LOOPD/assignments.md" 2>/dev/null)
+
+ROLE-SCOPED RECORDS (your own subset only; do not read other roles' files):
+$(python3 "$HA/l0l1.py" subset --assignments "$LOOPD/assignments.jsonl" --role injection \
+   --inventory "$LOOPD/recon-inventory.json" --out "$LOOPD/role-injection.jsonl" >/dev/null 2>&1; \
+  wc -l < "$LOOPD/role-injection.jsonl" 2>/dev/null || echo 0) record(s) -> $LOOPD/role-injection.jsonl
+
 You are the HUNT stage. Read $LOOPD/next-cells.txt (untested cells, most promising first) and the open
 leads in $LEADS. PROBE CANDIDATES COME FIRST: every lead with source=probe (reflect_probe /
 stored_probe / dom_sink_scan output in $LOOPD/probes/) is a machine-flagged candidate — reproduce it
@@ -409,7 +681,7 @@ Append results to $CHAINS {ts,lead,request,response,control,observation,subclass
 $(routing_block)"
   printf '%s\n' "$p" > "$LOOPD/prompt-hunt.txt"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage hunt "$LOOPD/prompt-hunt.txt" 80 || log "   (hunt non-zero)"
+  run_stage hunt "$LOOPD/prompt-hunt.txt" 80 || { log "   (hunt non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} hunt"; return 1; }
 }
 
 phase_chain(){
@@ -424,49 +696,227 @@ Do not mutate data. End with the ranked chains and each one's single missing ste
 $(routing_block)"
   printf '%s\n' "$p" > "$LOOPD/prompt-chain.txt"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage chain "$LOOPD/prompt-chain.txt" 60 || log "   (chain non-zero)"
+  run_stage chain "$LOOPD/prompt-chain.txt" 60 || { log "   (chain non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} chain"; return 1; }
+}
+
+phase_l6(){
+  log "=== PHASE l6 (mobile/API security) ==="
+  if [ "$DRY" = 1 ]; then log "   (dry-run: skipping l6)"; return 0; fi
+  local inv="$LOOPD/recon-inventory.json" l6="$LOOPD/l6"
+  local arts="${L6_ARTIFACTS:-$STATE/l6-artifacts}" schema="${L6_API_SCHEMA:-$STATE/api-schema.json}" acfg="${L6_AUTH_CONFIG:-$STATE/auth-config.json}"
+  if [ ! -s "$inv" ]; then
+    log "   ERROR: missing recon-inventory — l6 refused (no generic fallback)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status FAILED --detail "missing recon-inventory" >/dev/null 2>&1
+    return 1
+  fi
+  if ! python3 -c "
+import json,sys; sys.path.insert(0, sys.argv[3]); import l0l1
+inv=json.load(open(sys.argv[1])); allow=inv.get('scope',{}).get('allowlist') or []
+if not allow and sys.argv[2]: allow=[l.strip().lower() for l in open(sys.argv[2]) if l.strip()]
+s,e,a=l0l1.validate_inventory(inv, allow)
+sys.exit(1 if (e or not allow) else 0)" "$inv" "${HOSTS_FILE:-}" "$HA" >/dev/null 2>&1; then
+    log "   ERROR: recon-inventory failed validation — l6 refused"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status FAILED --detail "invalid recon-inventory" >/dev/null 2>&1
+    return 1
+  fi
+  mkdir -p "$l6"
+  local artfound=""; artfound=$(ls "$arts"/*.apk "$arts"/*.ipa "$arts"/*.zip 2>/dev/null | head -1 || true)
+  local have_schema=0; [ -s "$schema" ] && have_schema=1
+  if [ -z "$artfound" ] && [ "$have_schema" = 0 ]; then
+    log "   l6: SKIPPED (no mobile artifacts and no API schema) — validated inputs absent"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status SKIPPED --detail "no mobile artifacts / API schema" >/dev/null 2>&1
+    return 0
+  fi
+  local have_acfg=0; [ -f "$acfg" ] && have_acfg=1
+  if [ "$have_acfg" = 1 ]; then
+    log "   l6: auth-config present ($acfg) — identity-dependent tenant candidates enabled"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status OK --detail "auth-config present; identity-dependent candidates enabled" >/dev/null 2>&1
+  else
+    log "   l6: auth-config absent ($acfg) — static-only analysis; identity-dependent testing BLOCKED"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status BLOCKED --detail "auth-config missing: authentication-dependent L6 testing blocked (static-only continued)" >/dev/null 2>&1
+  fi
+  if [ "${L6_REQUIRE_AUTH:-0}" = "1" ] && [ "$have_acfg" = 0 ]; then
+    log "   l6: BLOCKED (L6_REQUIRE_AUTH=1 and no auth-config)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status BLOCKED --detail "authentication-dependent analysis requested; auth-config missing" >/dev/null 2>&1
+    return 0
+  fi
+  if [ "$have_acfg" = 0 ]; then acfg=""; fi
+  if [ -n "$artfound" ]; then
+    python3 "$HA/mobile_analyze.py" --artifact "$artfound" --out "$l6/mobile-findings.json" --evidence-prefix "$inv" >>"$LOG" 2>&1 || {
+      log "   ERROR: mobile analysis failed (stage FAILED)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status FAILED --detail "mobile analysis failed" >/dev/null 2>&1
+      return 1; }
+  fi
+  local acfg_args=()
+  if [ -n "$acfg" ]; then acfg_args=(--auth-config "$acfg"); else acfg_args=(--static-only); fi
+  python3 "$HA/api_ingest.py" --inventory "$inv" ${have_schema:+"--schema" "$schema"} --out-dir "$l6" --evidence-prefix "$inv" "${acfg_args[@]}" >>"$LOG" 2>&1 || {
+    log "   ERROR: API ingest failed (stage FAILED)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status FAILED --detail "api ingest failed" >/dev/null 2>&1
+    return 1; }
+  local nf na
+  nf=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['counts']['findings'])" "$l6/mobile-findings.json" 2>/dev/null || echo 0)
+  na=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['counts']['endpoints'])" "$l6/api-surface.json" 2>/dev/null || echo 0)
+  python3 "$HA/l6_queue.py" queue --loopd "$LOOPD" >>"$LOG" 2>&1 || {
+    log "   ERROR: L6 candidate handoff failed (stage FAILED)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status FAILED --detail "candidate handoff failed" >/dev/null 2>&1
+    return 1; }
+  local nq; nq=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(f\"discovered={d['discovered']} queued={d['queued']} dup={d['duplicates_skipped']}\")" "$l6/queue.json" 2>/dev/null || echo "queued=?")
+  log "   l6: mobile_findings=$nf api_endpoints=$na -> $l6 ($nq)"
+  python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status COMPLETED --detail "mobile=$nf api=$na $nq" >/dev/null 2>&1
+}
+
+phase_l10(){
+  log "=== PHASE l10 (coverage/learning feedback) ==="
+  if [ "$DRY" = 1 ]; then log "   (dry-run: skipping l10)"; return 0; fi
+  if [ -f "$LOOPD/.validate-failed" ]; then
+    log "   refusing l10: validation stage failed in this pass (fail closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l10 --status SKIPPED --detail "validation failed in this pass" >/dev/null 2>&1
+    return 1
+  fi
+  if python3 "$HA/l10.py" record --loopd "$LOOPD" --slug "$SLUG" --program "${L10_PROGRAM:-$SLUG}" \
+       --allow "${HOSTS_FILE:-}" >>"$LOG" 2>&1; then
+    local ns; ns=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(f\"validated={d['validated']} refused={d['refused']} learning={d['learning_written']}\")" "$LOOPD/l10-status.json" 2>/dev/null || echo "l10 done")
+    log "   l10: $ns"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l10 --status OK --detail "$ns" >/dev/null 2>&1
+  else
+    log "   ERROR: l10 feedback failed (stage FAILED)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l10 --status FAILED --detail "l10 failed" >/dev/null 2>&1
+    return 1
+  fi
+}
+
+phase_report(){
+  log "=== PHASE report (L5.2 validated-finding reports) ==="
+  if [ "$DRY" = 1 ]; then log "   (dry-run: skipping report generation)"; return 0; fi
+  if [ -f "$LOOPD/.validate-failed" ]; then
+    log "   refusing report: validation stage failed in this pass (fail closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name report --status SKIPPED --detail "validation failed in this pass" >/dev/null 2>&1
+    return 1
+  fi
+  if python3 "$HA/report_gen.py" --loopd "$LOOPD" --slug "$SLUG" --out-dir "$LOOPD/reports" >>"$LOG" 2>&1; then
+    local ng; ng=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(len(d['generated']))" "$LOOPD/report-status.json" 2>/dev/null || echo 0)
+    log "   report: $ng draft(s) generated from validated findings"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name report --status OK --detail "$ng drafts" >/dev/null 2>&1
+  else
+    log "   ERROR: report generation failed (stage FAILED)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name report --status FAILED --detail "report_gen failed" >/dev/null 2>&1
+    return 1
+  fi
 }
 
 phase_validate(){
   log "=== PHASE validate (opencode) ==="
+  rm -f "$LOOPD/.validate-failed"
   local p; p="$(common_rules)
-You are the VALIDATION stage. Validate ONLY candidates claiming real impact. For each: reproduce
+You are the VALIDATION stage. Validate EVERY candidate in the queue — including all queued L6 candidates — and give each one a verdict (reproduced true/false, control_holds); no candidate may be silently dropped. For each: reproduce
 end-to-end from a clean shell; run the negative control and show it FAILING; rule out static echo,
 caching and your own session; grade against the program grid; write
-$LOOPD/validations/<id>.json {id,asset,endpoint,class,severity,program,cvss,evidence,control,repro,impact,confidence,read_only:true}.
+$LOOPD/validations/<id>.json {id,asset,endpoint,class,severity,program,cvss,evidence,control,repro,impact,confidence,reproduced:true|false,control_holds:true|false,evidence_ref,read_only:true}.
+L6 CANDIDATES (source=l6): read $LOOPD/l6/candidates.jsonl and its leads entries (source=l6 in $LEADS); independently validate EVERY queued candidate (use its candidate_id as the validation id and keep its evidence_ref) — do not skip any; no candidate may be silently dropped. Record a verdict (reproduced true/false, control_holds) for each.
+LEAD CANDIDATES (non-L6): read $LOOPD/validation-manifest.jsonl; for EVERY manifest candidate either write validations/<candidate_id>.json with id=<candidate_id> and the manifest evidence_ref (same verdict fields), or record an explicit rejection/blocking with reason in $LOOPD/validation-dispositions.jsonl {candidate_id,status:REJECTED|BLOCKED,reason,evidence_ref}. No silent drops.
 If it cannot be reproduced with a passing control, mark it unproven — do NOT inflate.
 
 $(routing_block)"
+  local VNONCE; VNONCE=$(python3 -c "import secrets;print(secrets.token_hex(12))")
+  printf '%s\n' "$VNONCE" > "$LOOPD/.validate-nonce"
+  p="${p}
+
+RUN PROVENANCE: every validation record you write MUST include \"run_nonce\": \"${VNONCE}\"\nand \"reproduced\": true|false and \"control_holds\": true|false. Records without this run_nonce are refused by the signer."
   printf '%s\n' "$p" > "$LOOPD/prompt-validate.txt"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage validate "$LOOPD/prompt-validate.txt" 60 || log "   (validate non-zero)"
 
-  # MECHANICAL GATE (2026-12-05): the same model used to hunt and grade its own records.
-  # validate_gate.py refuses any validation JSON lacking required fields, an executed request
-  # for xss/injection claims, or a stated negative control on high/critical severity.
-  # A refused record is DOWNGRADED to a lead — it never reaches the notify gate as-is.
-  if ls "$LOOPD"/validations/*.json >/dev/null 2>&1; then
-    if ! python3 "$HA/validate_gate.py" "$LOOPD"/validations/*.json >>"$LOG" 2>&1; then
-      log "   GATE: some validation records refused (missing evidence/control) — see log"
-      for f in "$LOOPD"/validations/*.json; do
-        python3 - "$f" <<'PY' >>"$LOG" 2>&1 || true
-import json, sys, os
-f = sys.argv[1]
-try: d = json.load(open(f))
-except Exception: raise SystemExit
-problems = os.popen(f"python3 /root/hackbot-architecture/validate_gate.py {f}").read()
-if "REFUSED" in problems:
-    d["gate"] = "REFUSED_SELF_GRADE"
-    json.dump(d, open(f, "w"), indent=1)
-    print(f"   downgraded {os.path.basename(f)} -> lead (gate refusal)")
-PY
-      done
-    else
-      log "   GATE: all validation records carry minimum evidence"
+  # L8.2 B1/B2: authenticated authoritative pre-validation snapshot OUTSIDE $LOOPD
+  # ($STATE/.l8-authority/snapshot.json + snapshot.sig HMAC). Mandatory for the whole run.
+  if ! python3 "$HA/candidate_contract.py" freeze --loopd "$LOOPD" >>"$LOG" 2>&1; then
+    log "   ERROR: authoritative candidate snapshot failed (fail closed)"
+    touch "$LOOPD/.validate-failed"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "authoritative snapshot failed" >/dev/null 2>&1
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
+  local SNAPID
+  if ! SNAPID=$(python3 "$HA/candidate_contract.py" id --loopd "$LOOPD" 2>>"$LOG"); then
+    log "   ERROR: authoritative snapshot authentication failed (fail closed)"
+    touch "$LOOPD/.validate-failed"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "snapshot authentication failed" >/dev/null 2>&1
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
+  run_stage validate "$LOOPD/prompt-validate.txt" 60 || { log "   (validate non-zero — failing stage)"; python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "validation agent stage failed" >/dev/null 2>&1; touch "$LOOPD/.validate-failed"; PHASE_FAIL="${PHASE_FAIL:-} validate"; return 1; }
+
+  # L5.3: generic signer runs ONLY here (validation stage), after the independent validator wrote
+  # reproduction/control evidence. Hunt/recon stages never sign. Auth records keep their L5.2 path.
+  python3 "$HA/generic_sign.py" auto --loopd "$LOOPD" --validator-id "${VALIDATOR_ID:-validator:validate-stage}" --nonce-file "$LOOPD/.validate-nonce" >>"$LOG" 2>&1 \
+    || log "   (generic signing step returned non-zero — unsigned records will be refused by the gate)"
+
+  # L8.2: gate.py rungate is the single authoritative gate. It distinguishes signed PASS, accounted
+  # NEGATIVE verdicts (not promotion-eligible), and hard REFUSALS; any hard refusal/malformed record
+  # exits nonzero and fails the validation stage. No CLI downgrade loop (validate_gate CLI is strict).
+  rm -f "$LOOPD/gate-passed.txt"
+  if ! python3 "$HA/gate.py" rungate --loopd "$LOOPD" >>"$LOG" 2>&1; then
+    local gr; gr=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(f\"refused={d.get('refused',0)} negative={d.get('negative',0)} records={d.get('records',0)}\")" "$LOOPD/validation-status.json" 2>/dev/null || echo "status unavailable")
+    log "   ERROR: signed gate failed (fail closed: hard refusal or gate error; $gr)"
+    rm -f "$LOOPD/gate-passed.txt"
+    touch "$LOOPD/.validate-failed"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "gate refused/hard failure ($gr)" >/dev/null 2>&1
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
+  # B2: L6 reconciliation ALWAYS runs (never skipped because candidates file is missing);
+  # l6_queue uses the authoritative snapshot when present and fails closed on inventory tamper.
+  if ! python3 "$HA/l6_queue.py" reconcile --loopd "$LOOPD" --require-snapshot --snapshot-id "$SNAPID" >>"$LOG" 2>&1; then
+    log "   ERROR: L6 candidate handoff incomplete/tampered — fail closed"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "L6 candidates missing/invalid/tampered validation records" >/dev/null 2>&1
+    touch "$LOOPD/.validate-failed"
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
+  local l6exp; l6exp=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('l6',{}).get('count',0))" "$STATE/.l8-authority/snapshot.json" 2>/dev/null || echo 0)
+  if [ -d "$LOOPD/l6" ] || [ "$l6exp" != "0" ]; then
+    if ! python3 "$HA/l6_queue.py" account --loopd "$LOOPD" >>"$LOG" 2>&1; then
+      log "   ERROR: L6 accounting failed (fail closed)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "L6 accounting failed" >/dev/null 2>&1
+      touch "$LOOPD/.validate-failed"
+      PHASE_FAIL="${PHASE_FAIL:-} validate"
+      return 1
     fi
   fi
-
-  for f in "$LOOPD"/validations/*.json; do
+  # B1: lead manifest reconciliation ALWAYS runs against the authoritative snapshot;
+  # missing/deleted/truncated manifest or post-snapshot lead changes fail closed here.
+  if ! python3 "$HA/candidate_contract.py" reconcile --loopd "$LOOPD" --require-snapshot --snapshot-id "$SNAPID" >>"$LOG" 2>&1; then
+    log "   ERROR: lead candidate handoff incomplete/tampered — fail closed"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "lead candidates missing/invalid/tampered validation or disposition" >/dev/null 2>&1
+    touch "$LOOPD/.validate-failed"
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
+  if ! python3 "$HA/candidate_contract.py" summary --loopd "$LOOPD" --require-snapshot --snapshot-id "$SNAPID" >>"$LOG" 2>&1; then
+    log "   ERROR: validation accounting inconsistent or incomplete (fail closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "validation accounting inconsistent" >/dev/null 2>&1
+    touch "$LOOPD/.validate-failed"
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
+  # Stage honesty: authoritative status AFTER gate + reconciliation + accounting.
+  local vst; vst=$(python3 - "$LOOPD/validation-summary.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(json.dumps({"records": d["records"], "discovered": d["discovered"], "validated": d["validated"],
+                  "negative": d["negative"], "rejected": d["rejected"], "blocked": d["blocked"],
+                  "failed": d["failed"], "promoted": d["promoted"]}))
+PY
+)
+  local nrec; nrec=$(printf '%s' "$vst" | python3 -c "import json,sys;print(json.load(sys.stdin)['records'])")
+  local ndisc; ndisc=$(printf '%s' "$vst" | python3 -c "import json,sys;print(json.load(sys.stdin)['discovered'])")
+  local detail; detail=$(printf '%s' "$vst" | python3 -c "import json,sys;d=json.load(sys.stdin);print(f\"discovered={d['discovered']} validated={d['validated']} negative={d['negative']} rejected={d['rejected']} blocked={d['blocked']} failed={d['failed']} promoted={d['promoted']}\")")
+  if [ "$nrec" = "0" ] && [ "$ndisc" = "0" ]; then
+    log "   validate: SKIPPED (no candidates or validation records) — $detail"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status SKIPPED --detail "no candidates or validation records; $detail" >/dev/null 2>&1
+  else
+    log "   validate: COMPLETED — $detail"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status COMPLETED --detail "$detail" >/dev/null 2>&1
+  fi
+  for f in $(cat "$LOOPD/gate-passed.txt" 2>/dev/null); do
     [ -e "$f" ] || continue
     gated=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('gate',''))" "$f" 2>/dev/null || echo "")
     if [ "$gated" = "REFUSED_SELF_GRADE" ]; then
@@ -501,18 +951,33 @@ for ph in "${WANT[@]}"; do
       if [ -f "$LOOPD/.blocked" ]; then log "   skipping phase '$ph' — edge block in effect (recovery: block-watch.sh)"; continue; fi;;
   esac
   case "$ph" in
+    coverage) CLASS=coverage;; surface) CLASS=recon;; probes) CLASS=injection;;
+    recon) CLASS=recon;; auth) CLASS=authentication;; hunt) CLASS=injection;;
+    chain) CLASS=logic;; validate) CLASS=validation;; report) CLASS=reporting;;
+    l6) CLASS=api;; l10) CLASS=coverage;; esac
+  export CLASS
+  case "$ph" in
     coverage) phase_coverage;;
     surface)  phase_surface;;
     probes)   phase_probes;;
-    recon)    phase_recon;;
-    hunt)     phase_hunt;;
-    chain)    phase_chain;;
-    validate) phase_validate;;
+    auth)     phase_auth || PHASE_FAIL="${PHASE_FAIL:-} auth";;
+    recon)    phase_recon || PHASE_FAIL="${PHASE_FAIL:-} recon";;
+    hunt)     phase_hunt || PHASE_FAIL="${PHASE_FAIL:-} hunt";;
+    chain)    phase_chain || PHASE_FAIL="${PHASE_FAIL:-} chain";;
+    validate) phase_validate || PHASE_FAIL="${PHASE_FAIL:-} validate";;
+    report)   phase_report || PHASE_FAIL="${PHASE_FAIL:-} report";;
+    l6)       phase_l6 || PHASE_FAIL="${PHASE_FAIL:-} l6";;
+    l10)      phase_l10 || PHASE_FAIL="${PHASE_FAIL:-} l10";;
     *) log "   unknown phase '$ph'";;
   esac
+  if [ "$ph" = "validate" ] && printf '%s' "${PHASE_FAIL:-}" | grep -qw validate; then
+    log "   ABORT: validation failed — skipping remaining phases (fail-fast, L8.2)"
+    break
+  fi
 done
 log "=== $SLUG LOOP PASS END ==="
 # Surface the edge-block to the supervisor so it backs off instead of re-running the pass
 # every 20m into a black hole.
 [ -f "$LOOPD/.blocked" ] && exit 3
+if [ -n "${PHASE_FAIL:-}" ]; then log "=== LOOP PASS FAILED:$PHASE_FAIL ==="; exit 2; fi
 exit 0

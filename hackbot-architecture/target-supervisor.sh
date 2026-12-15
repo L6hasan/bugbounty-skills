@@ -27,8 +27,10 @@ while true; do
   [ -n "$HOSTS" ] && [ -f "$HOSTS" ] && args+=(--hosts "$HOSTS")
   [ -n "$EXCLUSIONS" ] && [ -f "$EXCLUSIONS" ] && args+=(--exclusions "$EXCLUSIONS")
   log "CYCLE begin"
-  bash "$HA/hunt-loop.sh" "${args[@]}" --phases coverage,surface,recon,hunt,chain,validate >>"$SUPLOG" 2>&1
+  bash "$HA/hunt-loop.sh" "${args[@]}" --phases coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10 >>"$SUPLOG" 2>&1
   rc=$?
+  if [ "$rc" -eq 2 ]; then printf '[%s] CYCLE FAILED rc=2 — required stage failed\n' "$(date '+%F %T')" >&2; fi
+  if [ "${HUNT_SUPERVISOR_ONCE:-0}" = "1" ]; then exit "$rc"; fi
   [ $rc -eq 75 ] && log "CYCLE skipped — another $SLUG pass holds the lock"
   if [ $rc -eq 3 ]; then
     # EDGE BLOCK: the estate is dropping our packets. block-watch.sh (spawned by the pass)

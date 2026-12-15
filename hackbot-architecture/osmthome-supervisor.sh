@@ -18,9 +18,11 @@ while true; do
     --scope /root/scope/osmthome-in-scope.txt \
     --hosts /root/scope/osmthome-hosts.txt \
     --exclusions /root/scope/osmthome-excluded-noise.txt \
-    --phases coverage,surface,recon,hunt,chain,validate \
+    --phases coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10 \
     >> "$LOG" 2>&1
   rc=$?
+  if [ "$rc" -eq 2 ]; then printf '[%s] CYCLE FAILED rc=2 — required stage failed\n' "$(date '+%F %T')" >&2; fi
+  if [ "${HUNT_SUPERVISOR_ONCE:-0}" = "1" ]; then exit "$rc"; fi
   echo "$(date -u +'%F %T') ══ osmthome PASS $pass END rc=$rc — sleeping 1800s ══" >> "$LOG"
   pass=$((pass+1))
   sleep 1800

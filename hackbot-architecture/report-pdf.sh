@@ -47,7 +47,12 @@ already_sent(){ grep -qxF "$1" "$SENT" 2>/dev/null; }
 FORCE=0; DRYRUN=0
 for _a in "$@"; do case "$_a" in --force) FORCE=1;; --dry-run) DRYRUN=1;; esac; done
 gate(){ # $1 = finding id OR json file path
-  if [ "$FORCE" = "1" ]; then log "GATE: --force override for $1 (operator override)"; return 0; fi
+  if [ "$FORCE" = "1" ]; then log "GATE: --force does NOT bypass the signed gate"; fi
+  if ! python3 /root/hackbot-architecture/gate.py check "$1" >/dev/null 2>&1; then
+    log "GATE HOLD $1 — no signed validation record (unsigned/invalid); no PDF rendered, nothing uploaded"
+    bash "$ROOT/notify-policy.sh" suppress "$1" lead "report-pdf gate: signed validation required" >/dev/null 2>&1 || true
+    return 1
+  fi
   local why
   if why="$(bash "$ROOT/notify-policy.sh" check "$1" 2>/dev/null)"; then log "GATE pass $1 — $why"; return 0; fi
   log "GATE HOLD $1 — not Exploited&Ready (${why:-ineligible}); no PDF rendered, nothing uploaded"

@@ -56,13 +56,13 @@ for conf in "$Q"/*.conf; do
   [ -n "$HOSTS" ] && [ -f "$HOSTS" ] && args+=(--hosts "$HOSTS")
   [ -n "$EXCLUSIONS" ] && [ -f "$EXCLUSIONS" ] && args+=(--exclusions "$EXCLUSIONS")
   if [ "$DRY" = 1 ]; then
-    log "DRY-RUN would launch: hunt-loop.sh ${args[*]} --phases coverage,surface,recon,hunt,chain,validate"
+    log "DRY-RUN would launch: hunt-loop.sh ${args[*]} --phases coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10"
     continue
   fi
   log "LAUNCH $slug  (target=$TARGET program=${PROGRAM:-n/a})"
   mkdir -p "$st"   # the nohup redirect below needs the state dir to exist first
   nohup bash "$HA/hunt-loop.sh" "${args[@]}" \
-        --phases coverage,surface,recon,hunt,chain,validate \
+        --phases coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10 \
         > "$st/intake-run.log" 2>&1 &
   pid=$!
   echo "$pid" > "$RUNNING/$slug.pid"
