@@ -192,6 +192,7 @@ run_stage(){
 
 phase_coverage(){
   log "=== PHASE coverage ($SLUG) ==="
+  if [ "$DRY" = 1 ]; then log "   (dry-run: skipping coverage)"; return 0; fi
   local rc=0
   python3 "$HA/mk-coverage-generic.py" --slug "$SLUG" --next 15 ${HOSTS_FILE:+--hosts "$HOSTS_FILE"} >>"$LOG" 2>&1 || rc=$?
   log "   rc=$rc"
@@ -399,24 +400,42 @@ PY
 
   # R03 technology fingerprint — failure is VISIBLE (no silent || true)
   local fp_rc=0 fpn=0
+  attempted=$((attempted+1))
   timeout 180 python3 "$HA/tech_fingerprint.py" --url "http://$TARGET/" --no-path-probe \
     --out "$pdb/fingerprint.json" >>"$LOG" 2>&1 || fp_rc=$?
-  if [ "$fp_rc" -ne 0 ] || [ ! -s "$pdb/fingerprint.json" ]; then
+  if [ "$fp_rc" -ne 0 ] || [ ! -s "$pdb/fingerprint.json" ] || ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,dict) and isinstance(d.get('components',[]),list)" "$pdb/fingerprint.json" >/dev/null 2>&1; then
+    failed=$((failed+1)); fails="${fails}fingerprint_rc_${fp_rc}_or_bad_output "
     log "   fingerprint: FAILED (rc=$fp_rc) — see $LOG"
     python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name fingerprint --status FAILED --detail "rc=$fp_rc" >/dev/null 2>&1
   else
+    completed=$((completed+1))
     fpn=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1])).get('components',[])))" "$pdb/fingerprint.json" 2>/dev/null || echo 0)
     log "   fingerprint: $fpn component(s)"
     python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name fingerprint --status OK --detail "$fpn components" >/dev/null 2>&1
   fi
 
   # L1 -> L0 handoff: normalized + deduped + scope-filtered inventory, then specialist assignments
+  local ircs=0 arc=0
+  attempted=$((attempted+1))
   python3 "$HA/l0l1.py" inventory --loopd "$LOOPD" --urls "$SURF/urls.txt" \
     --params "$SURF/params.txt" --tuples "$pdb/injectable-tuples.jsonl" \
     --fingerprint "$pdb/fingerprint.json" ${HOSTS_TXT:+--allow "$HOSTS_TXT"} \
-    --target "$TARGET" --out "$LOOPD/recon-inventory.json" >>"$LOG" 2>&1 || log "   inventory: FAILED"
+    --target "$TARGET" --out "$LOOPD/recon-inventory.json" >>"$LOG" 2>&1 || ircs=$?
+  if [ "$ircs" -ne 0 ]; then
+    failed=$((failed+1)); fails="${fails}inventory_rc_${ircs} "; log "   inventory: FAILED rc=$ircs"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name inventory --status FAILED --detail "rc=$ircs" >/dev/null 2>&1
+  else
+    completed=$((completed+1))
+  fi
+  attempted=$((attempted+1))
   python3 "$HA/l0l1.py" assign --loopd "$LOOPD" --inventory "$LOOPD/recon-inventory.json" \
-    --target "$TARGET" --slug "$SLUG" --ledger >>"$LOG" 2>&1 || log "   assign: FAILED"
+    --target "$TARGET" --slug "$SLUG" --ledger >>"$LOG" 2>&1 || arc=$?
+  if [ "$arc" -ne 0 ]; then
+    failed=$((failed+1)); fails="${fails}assign_rc_${arc} "; log "   assign: FAILED rc=$arc"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name assign --status FAILED --detail "rc=$arc" >/dev/null 2>&1
+  else
+    completed=$((completed+1))
+  fi
 
   # R02 provenance: every tuple records WHERE it was discovered (urls / js / crossjoin)
   if [ -s "$pdb/injectable-tuples.jsonl" ]; then
@@ -450,19 +469,71 @@ PROV
   #    path as positive control. Race is a concurrency count, with the locked endpoint as control.
   local ACFG="$STATE/auth-config.json"
   if [ -f "$ACFG" ]; then
-    timeout 900 python3 "$HA/authz_probe.py" --config "$ACFG" --out "$pdb/authz.json" --db 1 >>"$LOG" 2>&1
-    local ac; ac=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('candidates',0))" "$pdb/authz.json" 2>/dev/null || echo 0)
-    cand=$((cand+ac))
-    log "   authz: $ac candidate(s)"
-    if [ ! -f "$STATE/.probe-write-authorised" ]; then
-      log "   race: skipped (POST probes require $STATE/.probe-write-authorised)"
-    elif python3 -c "import json,sys;c=json.load(open(sys.argv[1]));sys.exit(0 if c.get('race_vuln_endpoint') else 1)" "$ACFG" 2>/dev/null; then
-      timeout 300 python3 "$HA/race_probe.py" --config "$ACFG" --i-authorise --out "$pdb/race.json" >>"$LOG" 2>&1
-      local rc_; rc_=$(python3 -c "import json,sys;print('yes' if json.load(open(sys.argv[1]))['verdict']=='CANDIDATE' else 'no')" "$pdb/race.json" 2>/dev/null || echo no)
-      [ "$rc_" = "yes" ] && { cand=$((cand+1)); log "   race: CANDIDATE (double-spend demonstrated)"; }
+    local azrc=0 ac=0 az_blocked=0 azwhy=""
+    attempted=$((attempted+1))
+    timeout 900 python3 "$HA/authz_probe.py" --config "$ACFG" --out "$pdb/authz.json" --db 1 >>"$LOG" 2>&1 || azrc=$?
+    azwhy=$(python3 -c "import json,sys
+try:
+ d=json.load(open(sys.argv[1]))
+ print(str(d.get('reason',''))[:180])
+except Exception:
+ print('')" "$pdb/authz.json" 2>/dev/null || true)
+    if [ "$azrc" -eq 3 ] || python3 -c "import json,sys
+try:
+ d=json.load(open(sys.argv[1]))
+ sys.exit(0 if isinstance(d,dict) and (d.get('verdict')=='BLOCKED' or d.get('blocked')) else 1)
+except Exception:
+ sys.exit(1)" "$pdb/authz.json" >/dev/null 2>&1; then
+      blocked=$((blocked+1)); az_blocked=1
+      [ -n "$azwhy" ] || azwhy="invalid/unsafe auth configuration"
+      log "   authz BLOCKED: $azwhy"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name authz --status BLOCKED --detail "$azwhy" >/dev/null 2>&1
+    elif [ "$azrc" -ne 0 ] || ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,dict)" "$pdb/authz.json" >/dev/null 2>&1; then
+      failed=$((failed+1)); fails="${fails}authz_rc_${azrc}_or_bad_output "; log "   probe FAILED: authz_probe rc=$azrc or missing/malformed output"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name authz --status FAILED --detail "authz_probe rc=$azrc or bad output" >/dev/null 2>&1
+    else
+      completed=$((completed+1))
+      ac=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('candidates',0))" "$pdb/authz.json" 2>/dev/null || echo 0)
+      cand=$((cand+ac))
+      log "   authz: $ac candidate(s)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name authz --status COMPLETED --detail "candidates=$ac" >/dev/null 2>&1
+    fi
+    if [ "$az_blocked" = 1 ]; then
+      blocked=$((blocked+1)); log "   race BLOCKED: auth-config invalid/blocked"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status BLOCKED --detail "auth-config invalid/blocked" >/dev/null 2>&1
+    elif [ ! -f "$STATE/.probe-write-authorised" ]; then
+      skipped=$((skipped+1)); log "   race: skipped (POST probes require $STATE/.probe-write-authorised)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status SKIPPED --detail "write-authorisation marker missing" >/dev/null 2>&1
+    else
+      local hrc=0; timeout 30 python3 "$HA/identity_config.py" has-race --config "$ACFG" >/dev/null 2>&1 || hrc=$?
+      if [ "$hrc" -eq 3 ]; then
+        blocked=$((blocked+1)); log "   race BLOCKED: auth-config invalid"
+        python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status BLOCKED --detail "auth-config invalid" >/dev/null 2>&1
+      elif [ "$hrc" -eq 1 ]; then
+        skipped=$((skipped+1)); log "   race: skipped (no race identity binding configured)"
+        python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status SKIPPED --detail "no race identity binding configured" >/dev/null 2>&1
+      else
+        local rrc2=0 rc_=no
+        attempted=$((attempted+1))
+        timeout 300 python3 "$HA/race_probe.py" --config "$ACFG" --i-authorise --out "$pdb/race.json" >>"$LOG" 2>&1 || rrc2=$?
+        if [ "$rrc2" -eq 3 ]; then
+          blocked=$((blocked+1)); log "   race BLOCKED: invalid/unsafe identity binding"
+          python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status BLOCKED --detail "race identity binding invalid" >/dev/null 2>&1
+        elif [ "$rrc2" -ne 0 ] || ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,dict) and 'verdict' in d" "$pdb/race.json" >/dev/null 2>&1; then
+          failed=$((failed+1)); fails="${fails}race_rc_${rrc2}_or_bad_output "; log "   probe FAILED: race_probe rc=$rrc2 or missing/malformed output"
+          python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status FAILED --detail "race_probe rc=$rrc2 or bad output" >/dev/null 2>&1
+        else
+          completed=$((completed+1))
+          rc_=$(python3 -c "import json,sys;print('yes' if json.load(open(sys.argv[1]))['verdict']=='CANDIDATE' else 'no')" "$pdb/race.json" 2>/dev/null || echo no)
+          [ "$rc_" = "yes" ] && { cand=$((cand+1)); log "   race: CANDIDATE (double-spend demonstrated)"; }
+          python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status COMPLETED --detail "candidate=$rc_" >/dev/null 2>&1
+        fi
+      fi
     fi
   else
-    log "   authz/race skipped: no $ACFG (credentials required — recorded as BLOCKED, not negative)"
+    blocked=$((blocked+1)); log "   authz/race skipped: no $ACFG (credentials required — recorded as BLOCKED, not negative)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name authz --status BLOCKED --detail "auth-config missing" >/dev/null 2>&1
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name race --status BLOCKED --detail "auth-config missing" >/dev/null 2>&1
   fi
 
   # R40 resource gate: never start agent stages on a saturated host
@@ -473,8 +544,6 @@ PROV
     rm -f "$LOOPD/.resource_blocked"
   fi
 
-  log "   probes: $n reflection URL(s) tested, $cand candidate(s)"
-  printf '{"ts":"%s","urls":%d,"candidates":%d}\n' "$(date -Is)" "$n" "$cand" >> "$LOOPD/probe-history.jsonl"
   # Surface candidates to the agent stages as LEADS they must reproduce, not re-discover.
   if [ -s "$pdb/candidates.tsv" ]; then
     while IFS=$'\t' read -r tgt ep mth cls; do
@@ -483,7 +552,16 @@ PROV
     done < "$pdb/candidates.tsv"
     log "   seeded $(wc -l < "$pdb/candidates.tsv") probe candidate(s) into $LEADS"
   fi
-  return 0
+  local pstatus=COMPLETED p_rc=0
+  if [ "$failed" -gt 0 ]; then pstatus=FAILED; p_rc=1
+  elif [ "$attempted" -eq 0 ]; then pstatus=SKIPPED; fi
+  printf '{"ts":"%s","status":"%s","attempted":%d,"completed":%d,"failed":%d,"blocked":%d,"skipped":%d,"urls":%d,"candidates":%d,"fails":"%s"}\n' \
+    "$(date -Is)" "$pstatus" "$attempted" "$completed" "$failed" "$blocked" "$skipped" "$n" "$cand" "$fails" > "$pdb/probe-status.json"
+  printf '{"ts":"%s","urls":%d,"candidates":%d,"status":"%s","attempted":%d,"completed":%d,"failed":%d,"blocked":%d,"skipped":%d}\n' \
+    "$(date -Is)" "$n" "$cand" "$pstatus" "$attempted" "$completed" "$failed" "$blocked" "$skipped" >> "$LOOPD/probe-history.jsonl"
+  log "   probes: $pstatus attempted=$attempted completed=$completed failed=$failed blocked=$blocked skipped=$skipped urls=$n candidates=$cand fails='$fails'"
+  python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name probes --status "$pstatus" --detail "attempted=$attempted completed=$completed failed=$failed blocked=$blocked skipped=$skipped fails=$fails" >/dev/null 2>&1
+  return "$p_rc"
 }
 
 phase_surface(){
@@ -685,18 +763,63 @@ $(routing_block)"
 }
 
 phase_chain(){
-  log "=== PHASE chain/bypass (opencode) ==="
-  local p; p="$(common_rules)
-You are the BYPASS/CHAINING stage. Read $CHAINS (candidates) and $LEADS.
-For each candidate: (a) BYPASS the control — encoding, case, path shapes, parameter pollution,
-alternate methods/headers, auth-context confusion; (b) CHAIN to real impact until it reaches a
-qualifying class or you can state exactly why it cannot. Append to $CHAINS.
-Do not mutate data. End with the ranked chains and each one's single missing step.
-
-$(routing_block)"
-  printf '%s\n' "$p" > "$LOOPD/prompt-chain.txt"
-  [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage chain "$LOOPD/prompt-chain.txt" 60 || { log "   (chain non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} chain"; return 1; }
+  log "=== PHASE chain (L4/L7 deterministic orchestration) ==="
+  if [ "$DRY" = 1 ]; then log "   (dry-run: skipping L4/L7 deterministic orchestration)"; return 0; fi
+  # L4 deterministic business-logic + race orchestration (only when a validated auth-config input exists;
+  # absent config keeps legacy no-op behavior for non-L4 targets/tests).
+  local l4cfg="${L4_AUTH_CONFIG:-$STATE/auth-config.json}" l4rc=0 l4out
+  if [ -f "$l4cfg" ]; then
+    l4out=$(python3 "$HA/l4_logic.py" run --loopd "$LOOPD" \
+            --scope-config "$HUNT_SCOPE_CONFIG" --policy-config "$HUNT_POLICY_CONFIG" \
+            --auth-config "$l4cfg" 2>&1) || l4rc=$?
+    printf '%s\n' "$l4out" >>"$LOG"
+    if [ "$l4rc" -eq 3 ]; then
+      log "   BLOCKED: L4 business-logic/race gate blocked (propagating fail-closed)"
+      # Remove only the zero-byte scaffold created by hunt-loop; never delete findings.
+      if [ -f "$LEADS" ] && [ ! -s "$LEADS" ]; then rm -f "$LEADS"; fi
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l4 --status BLOCKED --detail "L4 gate blocked" >/dev/null 2>&1
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name chain --status BLOCKED --detail "L4 gate blocked" >/dev/null 2>&1
+      return 3
+    elif [ "$l4rc" -ne 0 ]; then
+      log "   ERROR: L4 gate failed (rc=$l4rc) — failing stage"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l4 --status FAILED --detail "L4 gate failed rc=$l4rc" >/dev/null 2>&1
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name chain --status FAILED --detail "L4 gate failed rc=$l4rc" >/dev/null 2>&1
+      return 1
+    else
+      local l4d
+      l4d=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(f"gate={d.get("gate_status","?")} checks={d.get("checks",0)} candidates={d.get("candidates",0)} negative={d.get("negative",0)} inconclusive={d.get("inconclusive",0)}")' "$LOOPD/l4/status.json" 2>/dev/null || echo "completed")
+      log "   l4: COMPLETED ($l4d)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l4 --status COMPLETED --detail "$l4d" >/dev/null 2>&1
+    fi
+  else
+    log "   l4: SKIPPED (no validated auth-config input)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l4 --status SKIPPED --detail "no validated auth-config input" >/dev/null 2>&1
+  fi
+  local rc=0 out
+  out=$(python3 "$HA/l7_chain.py" run --loopd "$LOOPD" \
+        --scope-config "$HUNT_SCOPE_CONFIG" --policy-config "$HUNT_POLICY_CONFIG" --allow-empty 2>&1) || rc=$?
+  printf '%s\n' "$out" >>"$LOG"
+  if [ "$rc" -eq 0 ]; then
+    local st detail
+    st=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("gate_status","?"))' "$LOOPD/l7/status.json" 2>/dev/null || echo "?")
+    detail=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(f"gate={d.get("gate_status","?")} chains={d.get("chains",0)} eligible={d.get("eligible",0)} rejected={d.get("rejected",0)}")' "$LOOPD/l7/status.json" 2>/dev/null || echo "completed")
+    if [ "$st" = "NO_INPUT" ]; then
+      log "   chain: SKIPPED (no L7 inputs — not validation)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name chain --status SKIPPED --detail "no L7 inputs" >/dev/null 2>&1
+    else
+      log "   chain: COMPLETED ($detail)"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name chain --status COMPLETED --detail "$detail" >/dev/null 2>&1
+    fi
+    return 0
+  elif [ "$rc" -eq 3 ]; then
+    log "   BLOCKED: L7 chain gate blocked (propagating fail-closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name chain --status BLOCKED --detail "L7 chain gate blocked" >/dev/null 2>&1
+    return 3
+  else
+    log "   ERROR: L7 chain gate failed (rc=$rc) — failing stage"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name chain --status FAILED --detail "L7 chain gate failed rc=$rc" >/dev/null 2>&1
+    return 1
+  fi
 }
 
 phase_l6(){
@@ -727,17 +850,30 @@ sys.exit(1 if (e or not allow) else 0)" "$inv" "${HOSTS_FILE:-}" "$HA" >/dev/nul
     python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status SKIPPED --detail "no mobile artifacts / API schema" >/dev/null 2>&1
     return 0
   fi
-  local have_acfg=0; [ -f "$acfg" ] && have_acfg=1
+  local have_acfg=0; local acfg_why=""
+  if [ -f "$acfg" ]; then
+    if python3 "$HA/identity_config.py" validate --config "$acfg" --purpose l6 >/dev/null 2>&1; then
+      have_acfg=1
+    else
+      acfg_why=$(python3 "$HA/identity_config.py" validate --config "$acfg" --purpose l6 2>&1 | head -1 | sed 's/^\[BLOCKED\] identity_config: //' | cut -c1-160)
+      [ -n "$acfg_why" ] || acfg_why="auth-config validation failed"
+    fi
+  fi
   if [ "$have_acfg" = 1 ]; then
-    log "   l6: auth-config present ($acfg) — identity-dependent tenant candidates enabled"
-    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status OK --detail "auth-config present; identity-dependent candidates enabled" >/dev/null 2>&1
+    log "   l6: auth-config present ($acfg) — validated identity binding; identity-dependent tenant candidates enabled"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status OK --detail "validated auth-config; identity-dependent candidates enabled" >/dev/null 2>&1
   else
-    log "   l6: auth-config absent ($acfg) — static-only analysis; identity-dependent testing BLOCKED"
-    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status BLOCKED --detail "auth-config missing: authentication-dependent L6 testing blocked (static-only continued)" >/dev/null 2>&1
+    if [ -f "$acfg" ]; then
+      log "   l6: auth-config invalid ($acfg) — $acfg_why; static-only analysis; identity-dependent testing BLOCKED"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status BLOCKED --detail "auth-config invalid: $acfg_why" >/dev/null 2>&1
+    else
+      log "   l6: auth-config absent ($acfg) — static-only analysis; identity-dependent testing BLOCKED"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6-auth --status BLOCKED --detail "auth-config missing: authentication-dependent L6 testing blocked (static-only continued)" >/dev/null 2>&1
+    fi
   fi
   if [ "${L6_REQUIRE_AUTH:-0}" = "1" ] && [ "$have_acfg" = 0 ]; then
-    log "   l6: BLOCKED (L6_REQUIRE_AUTH=1 and no auth-config)"
-    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status BLOCKED --detail "authentication-dependent analysis requested; auth-config missing" >/dev/null 2>&1
+    log "   l6: BLOCKED (L6_REQUIRE_AUTH=1 and auth-config missing or invalid)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l6 --status BLOCKED --detail "authentication-dependent analysis requested; auth-config missing or invalid" >/dev/null 2>&1
     return 0
   fi
   if [ "$have_acfg" = 0 ]; then acfg=""; fi
@@ -814,6 +950,7 @@ caching and your own session; grade against the program grid; write
 $LOOPD/validations/<id>.json {id,asset,endpoint,class,severity,program,cvss,evidence,control,repro,impact,confidence,reproduced:true|false,control_holds:true|false,evidence_ref,read_only:true}.
 L6 CANDIDATES (source=l6): read $LOOPD/l6/candidates.jsonl and its leads entries (source=l6 in $LEADS); independently validate EVERY queued candidate (use its candidate_id as the validation id and keep its evidence_ref) — do not skip any; no candidate may be silently dropped. Record a verdict (reproduced true/false, control_holds) for each.
 LEAD CANDIDATES (non-L6): read $LOOPD/validation-manifest.jsonl; for EVERY manifest candidate either write validations/<candidate_id>.json with id=<candidate_id> and the manifest evidence_ref (same verdict fields), or record an explicit rejection/blocking with reason in $LOOPD/validation-dispositions.jsonl {candidate_id,status:REJECTED|BLOCKED,reason,evidence_ref}. No silent drops.
+L7 CHAIN HANDOFF: if $LOOPD/l7/l8-handoff.jsonl exists, read it; independently validate EVERY required component finding and the complete chain candidate (its validation id=candidate_id, evidence_ref=handoff evidence_ref; add l7_chain_id). Do not treat a chain as validated unless every component and the complete chain are reproduced with a failing control. No chain may be silently dropped.
 If it cannot be reproduced with a passing control, mark it unproven — do NOT inflate.
 
 $(routing_block)"
@@ -897,6 +1034,14 @@ RUN PROVENANCE: every validation record you write MUST include \"run_nonce\": \"
     PHASE_FAIL="${PHASE_FAIL:-} validate"
     return 1
   fi
+  # L7: eligible chains require independent signed validation of every component and complete chain.
+  if ! python3 "$HA/l7_chain.py" verify-l8 --loopd "$LOOPD" --scope-config "$HUNT_SCOPE_CONFIG" --policy-config "$HUNT_POLICY_CONFIG" >>"$LOG" 2>&1; then
+    log "   ERROR: L7 chain handoff not independently validated (fail closed)"
+    python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "L7 chain handoff not independently validated" >/dev/null 2>&1
+    touch "$LOOPD/.validate-failed"
+    PHASE_FAIL="${PHASE_FAIL:-} validate"
+    return 1
+  fi
   # Stage honesty: authoritative status AFTER gate + reconciliation + accounting.
   local vst; vst=$(python3 - "$LOOPD/validation-summary.json" <<'PY'
 import json, sys
@@ -957,9 +1102,17 @@ for ph in "${WANT[@]}"; do
     l6) CLASS=api;; l10) CLASS=coverage;; esac
   export CLASS
   case "$ph" in
-    coverage) phase_coverage;;
-    surface)  phase_surface;;
-    probes)   phase_probes;;
+    coverage) phase_coverage || PHASE_FAIL="${PHASE_FAIL:-} coverage";;
+    surface)
+      src=0
+      phase_surface || src=$?
+      if [ "$src" -eq 3 ]; then
+        log "   ABORT: surface BLOCKED (edge block) — skipping remaining phases"
+        break
+      fi
+      [ "$src" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} surface"
+      ;;
+    probes)   phase_probes || PHASE_FAIL="${PHASE_FAIL:-} probes";;
     auth)     phase_auth || PHASE_FAIL="${PHASE_FAIL:-} auth";;
     recon)    phase_recon || PHASE_FAIL="${PHASE_FAIL:-} recon";;
     hunt)     phase_hunt || PHASE_FAIL="${PHASE_FAIL:-} hunt";;
@@ -970,8 +1123,12 @@ for ph in "${WANT[@]}"; do
     l10)      phase_l10 || PHASE_FAIL="${PHASE_FAIL:-} l10";;
     *) log "   unknown phase '$ph'";;
   esac
-  if [ "$ph" = "validate" ] && printf '%s' "${PHASE_FAIL:-}" | grep -qw validate; then
-    log "   ABORT: validation failed — skipping remaining phases (fail-fast, L8.2)"
+  if [ -n "${PHASE_FAIL:-}" ]; then
+    if [ "$ph" = "validate" ]; then
+      log "   ABORT: validation failed — skipping remaining phases (fail-fast, L8.2)"
+    else
+      log "   ABORT: required phase '$ph' failed — skipping remaining phases (fail-fast, L0)"
+    fi
     break
   fi
 done
