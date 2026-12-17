@@ -28808,3 +28808,196 @@ ERRATUM (same pass, append-only): the working request quoted in §17.1074 is `{"
 **Rule.** Authorize the parent, not only the payload — and check whether the parent has a "selected/active" pointer the create can move.
 **Why it is a new general method.** Recorded re-parenting entries obtain READ access into a record you own; the recorded relocation entries copy an object and drop its ACL; here a stranger creates a NEW object inside the victim's container and changes what it renders.
 **Reproduced by us:** no — UNVERIFIED.
+
+### §17.1155 - THE SESSION RECORDS "BROKER LOGIN FINISHED" WITHOUT RECORDING WHO FINISHED IT: THE ACTIVE USER IS STILL WRITABLE AFTER THE IdP REDIRECT, SO ANY BROKERED ACCOUNT BECOMES ANY LOCAL ACCOUNT INCLUDING REALM ADMIN (Keycloak CVE-2026-127227)
+
+**Source:** https://github.com/advisories/GHSA-rhfc-r2wr-85hh (CVE-2026-127227, CWE-841, critical) + Red Hat CVE statement and RHSA-2026:115616 / RHSA-2026:115617 (Keycloak 26.4.19, RH-SSO 7.6.15) + https://bugzilla.redhat.com/show_bug.cgi?id=2572646 (read 2026-12-16). Full entry at §INTAKE-2026-12-16/01.
+**Also known as:** post-broker session subject substitution; reusable completion state; brokered-account → local-account takeover.
+**Mechanism.** "When completing an identity provider broker login flow, Keycloak records that the flow was finished in the authentication session without tracking which user completed it." An attacker with a valid brokered account "can manipulate the active user in the session to bypass authentication, allowing them to log in as any local user—including realm administrators—without requiring the victim's password or multi-factor authentication (MFA)." Red Hat's statement: authentication session state "across identity provider login flows is not strictly tied to the originating subject"; "an attacker possessing only a valid brokered account and the target's username can hijack high-privilege accounts".
+**Detection signal.** Server-side authentication sessions behind external IdP brokering (opaque `AUTH_SESSION_ID`/`auth_session_id` cookies, `/broker/<alias>/endpoint`, `login-actions` steps, a "first broker login"/"review profile"/"link by email" step); a completed-flag echoed in logs; a username field accepted in the same session that just finished an IdP leg.
+**Impact.** Any self-registered IdP account + a username → full takeover of that local account, incl. realm admin, with no password and no MFA (CNA: AV:N/AC:L/PR:L/S:C/C:H/I:H).
+**Transferable test.** Run the broker flow by hand with a self-registered IdP account; list every value the session holds between the IdP callback and the final step; replace the identity-bearing value with a second account's username and replay the next request. Inverse test: finish as A, then open the "link account"/"review profile" step naming B.
+**Rule.** A "login completed" note that does not name the subject it was completed for is a reusable credential for the realm.
+**Why it is a new general method.** The recorded Keycloak entry (CVE-2026-18963, ledger ~24222) re-enters a later STEP of one user's own reset flow; recorded `email` claim-trust entries concern attribute trust. This substitutes the SUBJECT of a completed brokered session and crosses users.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1156 - "ENCRYPTED TO THE PUBLIC KEY" IS NOT "SIGNED BY SOMEONE": A JWE IS ACCEPTED AS THE IDENTITY PROOF, THE PUBLIC KEY IS PUBLIC, AND THE PRINCIPAL CLAIM IS DESERIALISED (Apache Grails Spring Security REST CVE-2026-129701)
+
+**Source:** https://github.com/advisories/GHSA-4f8h-7rfx-vmjj (CVE-2026-129701, CWE-347, 9.8) + https://lists.apache.org/thread/zp06lyrqodptzl94x7gpo95x13yhhv40 and http://www.openwall.com/lists/oss-security/2026/12/15/24 (read 2026-12-16). Full entry at §INTAKE-2026-12-16/02.
+**Also known as:** JWE-as-authentication; encryption/signature confusion; encrypted-JWT branch skips signature verification.
+**Mechanism.** "…authenticate as any user via a JWT encrypted to that key, which the plugin accepted without a signature when `grails.plugin.springsecurity.rest.token.storage.jwt.useEncryptedJwt` is enabled." And: "The plugin also deserialized the principal claim of such a token, so an attacker can execute code where a class usable for that is on the application's classpath." "Applications that use the default signed JWTs are not affected."
+**Detection signal.** Tokens with FIVE dot-separated segments (JWE) instead of three; a JWKS key with `"use":"enc"`; `useEncryptedJwt` / `springsecurity.rest.token.storage.jwt` in a config or metrics dump; `spring-security-rest` in the dependency manifest; 401 on a random JWE but 200 on a JWE you encrypted to the server's own public key.
+**Impact.** Unauthenticated auth bypass as any user (9.8); RCE where a gadget class is on the classpath.
+**Transferable test.** Count the dots. At 5 segments: encrypt a self-made 3-part UNSIGNED JWT (admin username) to the app's public key and send it as `Authorization: Bearer`. Control A: same payload with a junk signature (must 401). Control B: same JWE re-encrypted to a throwaway key (must 401). Only the server's key yielding 200 proves it authenticates the encryption.
+**Rule.** "Only we could have read it" is what encryption proves; "only they could have written it" needs a signature — treat the public key as attacker input.
+**Why it is a new general method.** Recorded `alg: none` / key-confusion entries attack the SIGNATURE check; here there is no signature to check and the branch is a legitimate product feature.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1157 - THE VERIFIED TOKEN HAD NO EMAIL CLAIM, SO AN UNSIGNED REQUEST PARAMETER FILLED THE GAP: `auth.info.email` BECOMES WHAT THE BROWSER SENT, NEXT TO THE ATTACKER'S OWN uid (ueberauth_apple CVE-2026-135702)
+
+**Source:** https://github.com/advisories/GHSA-hmc7-wm6v-gpvv (CVE-2026-135702, CWE-348, CVSS 4.0 9.1) + https://cna.erlef.org/cves/CVE-2026-135702.html (fix commit f75fa70) (read 2026-12-16). Full entry at §INTAKE-2026-12-16/03.
+**Also known as:** claim gap-filling; unsigned `user` JSON merged with verified id_token claims; email-scope-free sign-in.
+**Mechanism.** "`handle_callback!/1` … merges the user JSON parameter, which the browser sends unsigned, with the claims of the verified id_token. When the id_token has no email claim, the strategy keeps the email from the user parameter and returns it as auth.info.email, next to the attacker's own uid. The attacker gets such a token by signing in without the email scope. This is the default configuration…" → "Applications that find or link accounts by auth.info.email sign the attacker in as the victim."
+**Detection signal.** "Sign in with" callbacks accepting a JSON blob in the body/query (`user={...}`, `profile=`, `data=`); account lookup or linking by email; a first sign-in that would create a second account for an existing email; an id_token you can decode that has `sub` and no `email`.
+**Impact.** Any free Apple/IdP account → session with the victim's email and the attacker's subject → account takeover (and persistent binding where linking is used).
+**Transferable test.** Inspect an identity token for account-key claims ABSENT by default (not empty), then complete the callback supplying that key for an existing account in the SDK's documented first-login body and see if you are signed in as, or linked to, that account.
+**Rule.** A claim missing from a verified token is an empty slot the merge fills from client input — and account lookup keys are the ones that matter.
+**Why it is a new general method.** Recorded entries are "provider does not require `email_verified`" (a verification-flag problem); here the token IS verified and simply lacks the key, so merge precedence decides identity.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1158 - "ABSENT" WAS TREATED AS "NO CHANGE" WHILE THE OTHER MAPPED FIELDS TREATED IT AS "EMPTY": REMOVE A USER FROM THE IdP GROUP, THE IdP OMITS THE ATTRIBUTE, AND THE OLD ROLE — INCLUDING ADMINISTRATOR — IS KEPT AT EVERY SIGN-IN (Cyberwatch CVE-2026-153083)
+
+**Source:** https://security.cyberwatch.com/advisories/CBW-SA-2026-0017 (CVE-2026-153083, 10.6.0–16.3.0 → 16.3.0; vendor CVSS 5.9) + https://github.com/advisories/GHSA-xqr7-pqg8-crrj (read 2026-12-16). Full entry at §INTAKE-2026-12-16/04.
+**Also known as:** missing-claim no-op; revocation that never lands; attribute-to-role reconciliation gap.
+**Mechanism.** "In the affected versions, the role was only recomputed when the roles attribute was present in the assertion or in the claims. When it was absent, Cyberwatch left the current role of the account unchanged." "Many identity providers leave an attribute out entirely when it has no value… typically the case of a groups attribute for a user who no longer belongs to any group." The other mapped settings (projects, Access to all assets, Access to Kibana) were correctly withdrawn on absence — asymmetry in one function.
+**Detection signal.** IdP attribute/group → role/project sync at every sign-in; a SAML response or ID token you can capture as your own user; a mapping table listing several attributes; docs saying "roles are synchronised at sign-in".
+**Impact.** A former admin removed from the IdP group keeps Administrator (full read/write of every project, stored credentials, users, settings) at each sign-in for as long as the IdP still authenticates them.
+**Transferable test.** Remove ONE mapped attribute at a throwaway local SAML IdP (or a test tenant whose attribute release you control), sign in, read your effective role; then remove a DIFFERENT mapped attribute and compare — the asymmetry is the bug. Without IdP control: does a first-ever sign-in land on the lowest role while a long-standing admin keeps the high one?
+**Rule.** For every mapped claim, "absent" must mean empty; one field out of five treated as "leave it alone" makes revocation silent.
+**Why it is a new general method.** Recorded IdP entries are attribute TRUST and assertion parsing; recorded deprovisioning-skip entries are a sweep missing a still-valid credential (e.g. lemlist, JWT surviving removal) — here the credential is re-minted compliantly and the ROLE is recomputed from a value that is not there.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1159 - `setURIResolver((href, base) -> null)` DOES NOT BLOCK `doc()`: IN JAXP A NULL RETURN MEANS "USE THE DEFAULT RESOLVER", SO AN XPATH FILTER READS AN UNAUTHENTICATED INTERNAL SERVICE, TAKES THE MANAGEMENT KEYSTORE, AND THE TLS KEY ALSO SIGNS TOKENS → SELF-MINTED `SUPER_ADMIN` (secunet konnektor TP-2026-178)
+
+**Source:** https://turingpoint.de/advisories/tp-2026-178 (CVE-2026-149352; firmware ≤ 6.0.8, fixed 6.1.4; CWE-643 + CWE-918 + CWE-321; CVSS:3.1 9.9 AV:N/AC:L/PR:L/S:C/C:H/I:H/A:H) + https://github.com/advisories/GHSA-vhh7-hfw3-jv4g (read 2026-12-16). Full entry at §INTAKE-2026-12-16/05.
+**Also known as:** null URI resolver as pass-through; XPath injection with document access; TLS key = token signing key.
+**Mechanism.** `DynamicEvent.matchesXPath` hands the client-supplied expression to Saxon-HE 12.5 (XPath 2.0) with `setURIResolver((href, base) -> null)` as protection — "die Rückgabe `null` bedeutet in JAXP Standardauflösung, `doc()` und `doc-available()` bleiben deshalb nutzbar". The internal REST route checks no auth ("`AcceptPolicyCallback()` gibt immer 1 zurück") and serves the management key store and its passwords; the TLS key is also the token-signing key, so the client signs its own token with role `SUPER_ADMIN`.
+**Detection signal.** Client-supplied XPath/XSLT/JSONPath/JMESPath (event filters, custom rules, search DSL); a Java stack with Saxon/JAXP and a resolver returning null/empty; internal services whose auth is a callback that always allows; a key store on an internal HTTP path; products reusing the TLS key as a signing key.
+**Impact.** One enrolled client slot (PR:L) → management takeover, S:C, 9.9.
+**Transferable test.** Read what the resolver RETURNS (null = default resolution in JAXP; only throwing denies), send `doc('<internal url>')`, `doc-available()` and `unparsed-text()`, and compare hit vs miss error text; then examine the internal target's own auth.
+**Rule.** "We returned null from the URI resolver" says it was consulted, not that the document was blocked — test the fetch, not the intent.
+**Why it is a new general method.** Recorded XXE entries have the parser's external-entity flag as the control; recorded SSRF entries reach the internal service with URL shapes. Here an expression language does it, and key reuse turns the file read into an administrator.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1160 - THE AUTH MIDDLEWARE MATCHES THE SSE STREAM PATH AND NOT THE MESSAGE-POST PATH: `/messages` IS WHERE THE TOOL CALLS GO, AND A GLOBAL-CREDENTIAL FALLBACK HANDED THEM THE OPERATOR'S ATLASSIAN TOKEN (mcp-atlassian CVE-2026-152979)
+
+**Source:** https://github.com/advisories/GHSA-3p95-mgrw-c735 (CVE-2026-152979, CWE-288, 10.0 AV:N/AC:L/PR:N/U:N/S:C/C:H/I:H/A:H; 0.22.0–0.23.1) + https://www.vulncheck.com/advisories/mcp-atlassian-0.22.0-before-0.23.1-authentication-bypass-via-sse-transport (read 2026-12-16). Full entry at §INTAKE-2026-12-16/06.
+**Also known as:** middleware route-coverage gap on a dual-route transport; `ALLOW_GLOBAL_CRED_FALLBACK` identity substitution.
+**Mechanism.** "…unauthenticated attackers can execute tools because `UserTokenMiddleware` never matches the `/sse` and `/messages` paths under SSE transport. With `ALLOW_GLOBAL_CRED_FALLBACK` enabled, attackers can call tools like `jira_search` over SSE sessions to read, create, and delete Jira and Confluence content using the operator's credentials." The SSE transport is two URLs: `GET /sse` (stream, advertises the session endpoint) and `POST /messages?session_id=…` (carries `tools/call`); the POST is what the middleware didn't cover, and an absent Authorization header triggers the global credential.
+**Detection signal.** An exposed `mcp-*` server on SSE transport; a JSON-RPC POST path distinct from the stream path (`/messages`, `/rpc`, `/sse/messages`); middleware names in docs/repo; env `ALLOW_GLOBAL_CRED_FALLBACK`, `JIRA_*`, `ATLASSIAN_*`; `/sse` 200 while `/health` 401; an SSE `endpoint` event naming the POST URL.
+**Impact.** No account → Jira/Confluence read/create/delete as the operator (CNA 10.0); any fetch/shell tool = internal SSRF/RCE.
+**Transferable test.** Enumerate the transport's route PAIRS and send the same tool call to each: `GET /sse` + `POST /messages?session_id`, `POST /mcp`, `POST /` with `Accept: text/event-stream`, plus trailing-slash and `//` variants — no Authorization, garbage Authorization, then with the documented fallback.
+**Rule.** Auth middleware matching a list of path strings authenticates the list, not the service; an SSE transport has two URLs and one of them is where the work happens.
+**Why it is a new general method.** Recorded MCP entries are tool-argument bugs inside an authenticated session; recorded middleware-bypass entries (CVE-2025-29927 `x-middleware-subrequest`) trick the middleware by header. Here it is never routed to, and a fallback converts "no auth" into "operator auth".
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1161 - THE FILTER RAN BEFORE THE YAML DECODER THAT PRODUCES `<`: A MERMAID LABEL SMUGGLED `\x3c`, SURVIVED A DENYLIST SANITIZER BECAUSE `<button>` AND `data-*` ARE NOT ON IT, AND jquery-ujs TURNED `data-remote` + `data-type="script"` INTO A `<script src>` FROM A CSP-ALLOWLISTED JSONP HOST (HackerOne #4266784, $7,000)
+
+**Source:** https://hackerone.com/reports/4266784 (HackerOne's own program; disclosed 2026-12-15T17:31Z; high 8.5; $7,000; team summary at `summaries[0].content` of the `.json` endpoint) (read 2026-12-16). Full entry at §INTAKE-2026-12-16/07.
+**Also known as:** filter-before-decode ordering; denylist SVG sanitizer + element/attribute allowlist gap; delegated `data-remote` script transport; CSP wildcard JSONP gadget.
+**Mechanism.** Mermaid `A@{ label: "..." }` parses the label as YAML, and "YAML decodes the escapes `\x3c`, `\u003c`, and `\U0000003c` to `<`. The pre-render filter checked for literal `<` followed by a letter and ran before YAML decoding". The output sanitizer "removed script-capable tags and `on*` event-handler attributes on a denylist. It did not remove `<button>` or any `data-*` attribute." jquery-ujs "delegates a click handler for elements carrying `data-remote` and issues a request to the element's `data-url`"; with `data-type="script"` and a cross-origin URL it inserts a classic `<script src>`. CSP `script-src` "included `https://*.amplitude.com`. The wildcard matched a subdomain that exposed a JSONP endpoint returning `callback(...)`" with `application/javascript`. A `data-method="post"` + `data-params` variant attaches the page's CSRF token and fires GraphQL.
+**Detection signal.** A page rendering a stored markup DSL as inline SVG; a CSP with a wildcard third-party in `script-src`; jquery-ujs/rails-ujs globally initialised; a sanitizer configured by removal list; any JSONP endpoint on an allowlisted host reflecting `callback`.
+**Impact.** Stored one-click XSS in the app origin; for an org-admin viewer, a persistent API token minted → off-session read of undisclosed reports of that org's programs (impact boundary: same org only, per the team).
+**Transferable test.** Submit a payload with no `script`/`on*` — `<button data-remote="true" data-url="https://<allowlisted-jsonp>/x?callback=alert" data-type="script">` written as `A@{ label: "\x3cbutton …" }` — and inspect the rendered DOM; control is the same tag with a literal `<`. Then grep the CSP for every `*.` wildcard and test each for reflected `callback`.
+**Rule.** A pre-render character filter is void if a decoder layers after it; a denylist sanitizer is void if any element+attribute pair can still issue a request; the CSP allowlist is attack surface.
+**Why it is a new general method.** Recorded GitLab Mermaid entries attack the config directive (`%%{init}` → prototype pollution / `themeCSS`); recorded rails-ujs entries use `data-remote` with a same-origin href. New here is the STAGE ORDER: filter → YAML decode → render → denylist sanitize → delegated handler → CSP wildcard.
+**Reproduced by us:** no — VERIFIED-BY-REPORT (team summary + fix/retest), not reproduced.
+
+### §17.1162 - THE UPLOAD POLICY NAMED "VIDEO" AND THE DECODER SET WAS UNBOUNDED: A MOV CARRYING AN OpenEXR (DWA) FRAME AND A MagicYUV FILE BOTH REACHED FFMPEG DECODERS NOBODY LISTED (Basecamp #3935469 + #3934748)
+
+**Source:** https://hackerone.com/reports/3935469 (CVE-2025-59732, OpenEXR DWA heap overwrite; "video poster worker") and https://hackerone.com/reports/3934748 (CVE-2026-8461, MagicYUV heap overwrite; "Very likely RCE"; "video analyzer"), both disclosed 2026-12-15T05:5xZ, high, program summaries (read 2026-12-16). Full entry at §INTAKE-2026-12-16/08.
+**Also known as:** container allowlist vs codec allowlist; format-marker decoder selection; reachability-first CVE reporting.
+**Mechanism.** "A project member could upload a MOV holding a malformed OpenEXR (DWA) frame that our server-side video processing handed to FFmpeg's OpenEXR decoder" / "a malformed MagicYUV video that our server-side video processing handed to FFmpeg's MagicYUV decoder". Fix: "allowing FFmpeg to open only the codecs and formats we expect from uploaded video". "The researcher proved the decoder was reachable in production using a harmless file, and showed memory corruption only in a local copy of the affected build."
+**Detection signal.** Server-side video conversion (poster, thumbnail, analyzer, HLS); an upload policy phrased by MIME/extension with no codec list; `ffmpeg`/`ffprobe` on the host; a MOV/AVI compressor id the UI never produces.
+**Impact.** Project member upload → decoder heap overflow on the media host → likely RCE in the transcoding worker (and cross-tenant read if that worker can see other projects' files).
+**Transferable test.** Upload a benign specimen whose payload is a format nobody advertises (OpenEXR/DWA frame in a MOV, MagicYUV-tagged AVI, JPEG2000/DPX in a MOV, playlist in an `.avi`) and confirm the decoder ran via timing, output, error text or callback; then match the decoder against that library build's CVEs. Order: reachability → version → CVE.
+**Rule.** An upload allowlist that names containers does not name codecs — prove the decoder is reachable with a harmless file before claiming the CVE.
+**Why it is a new general method.** The recorded FFmpeg entry (harvest ~5328) is SSRF by playlist content; recorded media-pipeline entries (e.g. §17.1150) are file-read side effects of a tool's grammar. Here the container is valid and the failure is in the decoder's code.
+**Reproduced by us:** no — VERIFIED-BY-REPORT, not reproduced.
+
+
+### §17.1163 - A DIRECTORY BACKEND THAT DISPATCHES WRITES BEFORE THE ACL: UNAUTHENTICATED ADD OF A FORGED CA + A WRITABLE ACI ON THE ENCRYPTION-CONFIG CONTAINER = LOGIN AS ANY EXISTING IDENTITY (389-ds-base CVE-2026-137554)
+
+**Source:** https://github.com/advisories/GHSA-38fx-7r9w-82gh (CVE-2026-137554, CWE-862, 9.8) + Red Hat CVE record + RHSA-2026:116551/116552 — read 2026-12-16.
+**Also known as:** authorization missing in a directory-server plugin's write path; trust-store write → certificate-to-identity authentication; the ACI that governs the backend being writable by the client it governs.
+**Mechanism.** "The dynamic-certificate backend does not perform authorization checks on LDAP operations that modify the server's NSS certificate trust store, allowing an unauthenticated network client to insert an untrusted certificate authority, alter or remove existing certificate trust entries, and modify the encryption configuration container's own access-control instructions." Vendor: "introduced with the dynamic-certificate backend added in 389-ds-base 3.2.0 … In addition to certificate add/modify/delete/rename, the affected backend also permits an unauthenticated client to modify the access-control instructions stored on the encryption configuration container itself, which could be used to leave a persistent, broadly-permissive access rule in place independent of any specific forged certificate." And: "Where certificate-to-identity mapping is configured, this may additionally allow authentication as an existing identity without credentials."
+**Detection signal.** 389-ds >= 3.2.0 / Red Hat Directory Server with the dynamic-certificate backend; an anonymous bind accepted; `aci` stored on config entries; LDAP answers that distinguish "no such attribute" from "insufficient access"; client-certificate authentication configured on the same directory.
+**Impact.** No credentials → CA in the NSS trust store and a persistent permissive ACI → authenticate as an existing identity (PR:N, 9.8).
+**Transferable test.** Run the write as PR:N first: `ldapsearch -x -H ldap://host:389 -b <config suffix>` for the encryption/cert container and its `aci`, then `ldapadd`/`ldapmodify` with `-x` and no `-D` on a trust entry and on the container's `aci`. Controls: same op with a low-privilege bind; same op on the patched build.
+**Rule.** A directory plugin's operations are dispatched inside the server and may never reach the ACL layer — test the write as an anonymous client.
+**Why it is a new general method.** Recorded LDAP entries are injection into a search filter in an app; recorded "missing authorization" entries are HTTP handlers; this is the directory's own authorization layer, and the ACL itself is the writable object.
+**Reproduced by us:** no — UNVERIFIED (quotes from GHSA + Red Hat statement; commands ours).
+
+### §17.1164 - THE FILE ALLOWLIST IS COMPUTED FROM THE MODULE GRAPH: A VIRTUAL MODULE ID BUILT FROM THE URL IS UNESCAPED, SO `/@id/__vite-browser-external:…` IMPORTS A PATH OUTSIDE `server.fs.allow`, AND THE `eval` EXTRACTOR IS THE RCE LEG (Vite CVE-2026-140097)
+
+**Source:** https://github.com/advisories/GHSA-p4f5-76q4-ffq7 (CVE-2026-140097, CWE-116, critical) — read 2026-12-16.
+**Also known as:** dev-server virtual-module injection; fs allowlist bypass by module-graph reference; `globalThis.process.getBuiltinModule` as the sandbox-escape primitive inside a bundler.
+**Mechanism.** "`__vite-browser-external:<suffix>` … and `__vite-optional-peer-dep:<suffix>` virtual modules embedded the module ID, which is derived from the URL, without escaping. The `<suffix>` can be any value, so any code was able to be injected in those modules." Leg 1: "the modules referenced by a module are allowed for the `server.fs` check … if the attacker injects `import '/path/to/some-secret-file.txt'`, `/path/to/some-secret-file.txt` can be fetched." Leg 2: "Vite uses `eval` to extract the value in the module code for `new Worker` and `import.meta.glob` … there's a bypass like `globalThis.process.getBuiltinModule`." Condition: dev server exposed with `--host` / `server.host`.
+**Detection signal.** `/@vite/client`, `/@id/`, `/@fs/`, `?import` on a network-reachable port; the 403 body "outside of Vite serving allow list" proves the check exists.
+**Impact.** Read any file the dev process can read; then server-side eval → RCE as that user.
+**Transferable test.** `GET /@fs/<abs path>` → 403; then `GET /@id/__vite-browser-external:` + a suffix that emits `import '/@fs/<abs path>'`; re-request `/@fs/<abs path>` → content. Then a `new Worker(...)`/`import.meta.glob(...)` shape for the eval leg.
+**Rule.** A dev server's fs allowlist trusts anything a module references — make the tool create the reference.
+**Why it is a new general method.** Earlier dev-tool entries bypass a header/path check; this one derives trust from the bundler's own module graph and adds an eval-extractor RCE leg.
+**Reproduced by us:** no — UNVERIFIED (advisory PoC and quotes).
+
+### §17.1165 - A POOL SLOT RELEASED MID-PACKET: THE TAIL OF YOUR PACKET IS WRITTEN TO WHICHEVER CONNECTION REUSES THE SLOT, AS ANOTHER USER IN ANOTHER DATABASE (PgBouncer CVE-2026-145683)
+
+**Source:** https://github.com/advisories/GHSA-h656-5jjg-hj6x (CVE-2026-145683, CWE-416, 9.9) — read 2026-12-16.
+**Also known as:** pooler slot reuse / cross-tenant SQL execution; "SQL as another user, in another database".
+**Mechanism.** "In transaction and statement pooling mode, PgBouncer before 1.26.2 can release a server connection back to the pool while its client is still forwarding a packet to it. The rest of that packet is then sent to whichever server connection next reuses the same slot, including one in another pool authenticated as a different user."
+**Detection signal.** A pooler in transaction/statement mode shared across roles or databases; `SHOW POOLS`/`SHOW SERVERS`; per-tenant logins on one cluster.
+**Impact.** Authenticated low-privilege client → SQL under another role in another database (9.9).
+**Transferable test.** Two roles on one pooler: session A COMMITs while a large packet is still in flight; look for A's bytes surfacing in B's errors/results; record whether pools are shared across tenants (that decides the severity).
+**Rule.** At a pooler the client→server attribution is bookkeeping, not authentication — desync at the database protocol layer is tenant isolation.
+**Why it is a new general method.** Recorded smuggling entries desync HTTP; this is slot reuse inside a database pooler.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1166 - THREE WAYS AN ABSENT PASSWORD IS A VALID PASSWORD: NULL → THE LITERAL "md5", AN EMPTY SCRAM SECRET, AND THE REPLICATION CONNECTION CHECKED AGAINST THE WRONG HBA RULE (PgBouncer CVE-2026-145678/-145680/-145679)
+
+**Source:** GHSA-4f26-pxv4-p55p (9.1), GHSA-m6h6-47h6-pvr3 (9.8), GHSA-r44x-6j2h-47jr (9.8) — read 2026-12-16.
+**Also known as:** auth decision on a missing value; NULL-coalesced credential; policy selected by a client-supplied startup parameter.
+**Mechanism.** (a) "when auth_query returns a NULL password for a user, the string `\"md5\"` is stored as that user's password and accepted as valid … applies to roles whose password has expired … to roles without a password." (b) "accepts a SCRAM login with an empty password for users whose stored password is empty … users listed in auth_file without a password, users removed from auth_file followed by a reload … the built-in pgbouncer user." (c) "the wrong HBA rule is checked for replication connections … log in as any user that has no entry in auth_file."
+**Detection signal.** Auth store that can return no row (expired password, deleted user, password-less service role); `auth_file` entries with blank passwords; `auth_type=hba` with mixed ldap/replication rules; a `replication` startup parameter selecting policy.
+**Impact.** Unauthenticated attacker who knows a role name logs in as it.
+**Transferable test.** Enumerate roles the store resolves, then try: no password, empty password, the literal `md5`, and a `replication=1` startup message. Controls: a role with a real password.
+**Rule.** An auth store that can return "no such row" is a test case — absence must reject, and it often compares equal to something the attacker can send.
+**Why it is a new general method.** Recorded default-credential entries are literals in source; here the literal is produced at runtime from NULL/empty and the policy key is client-supplied.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1167 - THE MASS-ASSIGNED FIELD IS THE RECORD SELECTOR: `username` IN THE SETTINGS BODY CHOOSES WHOSE ROW GETS YOUR PASSWORD HASH (xyOps CVE-2026-154172)
+
+**Source:** https://github.com/advisories/GHSA-8cv4-52xf-3rwv (CVE-2026-154172, CWE-915, 8.3) — read 2026-12-16.
+**Also known as:** swap-the-subject mass assignment; self-service endpoint writing another user's record; ATO by record-selector reassignment.
+**Mechanism.** "mass assignment vulnerability in the api_user_settings handler in lib/api/user.js that fails to strip the username parameter. Authenticated attackers can submit another account's username, including an administrator's, to overwrite that record with their own password hash and log in as the victim."
+**Detection signal.** A self-service save that echoes an identifier you did not type; extra fields (`username`, `user_id`, `id`, `email`) accepted silently; handler writing by a key from the body; a client posting the whole object.
+**Impact.** Any authenticated low-privilege user → admin account takeover.
+**Transferable test.** Replay the save with one extra field at a time, then log in as that account with your own password; controls: without the field, and with your own username.
+**Rule.** In a swap-the-subject bug the field that names the row is the vulnerability — form-level allowlists do not protect the model.
+**Why it is a new general method.** The 36 recorded mass-assignment entries add a privilege field; this one changes the target record, turning an ordinary profile save into an ATO.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1168 - A COLOUR FIELD IS COMPILED AS LESS: CLOSE THE DECLARATION AND `@import (inline)` A FILE — THE BYTES ARE EXFILTRATED IN THE PREVIEW AND IN OUTBOUND MAIL (October CMS CVE-2026-154379)
+
+**Source:** https://github.com/advisories/GHSA-gjw8-cgfw-77x4 (CVE-2026-154379, CWE-73, 6.5) — read 2026-12-16.
+**Also known as:** stylesheet-preprocessor directive injection; colour field → `@import (inline)` → arbitrary file read through the render channel.
+**Mechanism.** "authenticated backend users with mail.templates permission … read server files by injecting LESS directives into mail brand color fields. Attackers can set a color value like body_bg that closes the LESS assignment and adds an @import (inline) directive, exposing file contents in the Mail Branding preview and outbound emails."
+**Detection signal.** Colour/size/URL fields feeding a server-side LESS/SCSS/Sass compile (mail branding, theme customizer, template editor); compiled CSS returned in a preview or an e-mail.
+**Impact.** Template-permission user → read any file the PHP process can read (secrets → credential reuse).
+**Transferable test.** `#fff; @import (inline) "/etc/hostname";` (LESS) or `@import url("file:///etc/hostname");` (Sass) in the colour field, then read the preview/mail. Controls: plain colour; a non-existent path.
+**Rule.** A colour field is untrusted stylesheet source the moment a preprocessor sees it; `(inline)` turns it into a file read and the feature's own output is the exfil channel.
+**Why it is a new general method.** Recorded CSS entries are client-side injection; recorded SSTI entries execute in templates; this is server-side file read via a build-time directive.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1169 - THE CHILD'S ENV IS CLEAN BUT THE PID NAMESPACE IS SHARED: READ A SIBLING'S `/proc/<pid>/environ` FROM "RUN PYTHON" AND PROVE IT WITH `sts:GetCallerIdentity`
+
+**Source:** https://medium.com/@kenjisubagja/when-run-python-is-a-feature-escaping-a-well-built-sandbox-through-proc-46442adb1963 (published 2026-12-16, vendor unnamed, bounty paid after fix) — read 2026-12-16.
+**Also known as:** sandbox neighbour-process credential leak; env-stripping is not isolation; intended-code-execution → execution-role takeover.
+**Mechanism.** "The sandboxed child shared a PID namespace with the process that launched it. From inside user code I could read another process's `/proc/<pid>/environ`, and that sibling still carried the cloud execution-role credentials the wrapper had removed from the child." Everything else held: non-privileged uid, metadata blocked, internal ranges unreachable, child env stripped, cross-tenant API denied, microVM per invocation.
+**Detection signal.** A product that runs user code (functions, scripts, notebooks, playgrounds, CI steps, report builders); `/proc/<pid>` enumerable from inside; egress to 169.254.169.254 blocked while a launcher/sidecar holds the cloud role; a trial or write-collaborator role that reaches the runner.
+**Impact.** Free-trial account → production serverless execution role → every tenant's storage/database.
+**Transferable test.** From inside user code, with `env -i`, read `/proc/*/environ` and `/proc/*/cmdline`; validate a candidate with ONE `sts:GetCallerIdentity`; keep nothing and report what you did not touch.
+**Rule.** The sandbox is the boundary; a clean child env says nothing about the processes it can see.
+**Why it is a new general method.** Recorded `/proc` entries are file-read gadgets (`/proc/<pid>/fd`); here the code execution is intended and the leak is a neighbour process's environment.
+**Reproduced by us:** no — VERIFIED-BY-REPORT-BODY (author's first-person account).
+
+### §17.1170 - THE CSRF GUARD RETURNS SUCCESS ON AN EMPTY POST BODY AND THE ACTION READS ITS TARGET FROM THE QUERY STRING; AN EMPTY TARGET MEANS "THE CURRENT FOLDER" (Roundcube #4166876)
+
+**Source:** https://hackerone.com/reports/4166876 (Roundcube 1.7.5, medium 5.4, disclosed 2026-12-16) — read 2026-12-16.
+**Also known as:** CSRF token check short-circuit; channel split between guard and handler; empty-value fallback widening a batch action.
+**Mechanism.** "can process the `folder_purge` action without a valid CSRF token when the request has an empty POST body … `_mbox`, which can be supplied in the query string … The purge handler reads `_mbox` from POST only, so it receives an empty value. The IMAP storage layer interprets that empty source mailbox as the current folder and moves the full `1:*` message range to Trash." Guard code: `request_security_check($mode = INPUT_POST)` → `check_request()` → `if (($mode == INPUT_POST && empty($_POST)) || ($mode == INPUT_GET && empty($_GET))) return`.
+**Detection signal.** A guard taking a request "mode" and early-returning on an empty body; actions reading some params from query, some from body; batch actions whose "all/current" target is the empty value of a field; secure-URL settings off by default.
+**Impact.** One attacker page + a logged-in victim → whole mailbox moved to Trash, no token.
+**Transferable test.** Re-send every state-changing call with an empty body and the params in the query string; look for success where a token was required; grep for `empty($_POST)`/`empty($request->all())` early returns before the token compare.
+**Rule.** A CSRF guard checks the channel it was written for — an empty body can short-circuit it and an empty target can widen the action to everything.
+**Why it is a new general method.** Recorded CSRF entries are endpoints that never check; here the check exists and passes for one request shape.
+**Reproduced by us:** no — VERIFIED-BY-REPORT-BODY (reporter's code quotes).

@@ -17,7 +17,7 @@
 #
 # usage: hunt-loop.sh --target <host> [--slug S] [--scope FILE]
 #                     [--phases coverage,surface,recon,hunt,chain,validate]
-#                     [--dry-run]
+#                     [--dry-run] [--resume]
 set -uo pipefail
 export PATH="/root/.hermes/hermes-agent/.hermes/bin:/root/go/bin:/usr/local/bin:/root/.local/bin:/usr/bin:/bin:${PATH:-}"
 
@@ -27,11 +27,13 @@ export PATH="/root/.hermes/hermes-agent/.hermes/bin:/root/go/bin:/usr/local/bin:
 gct(){ local n; n=$(grep -c "$@" 2>/dev/null); printf '%s' "${n:-0}"; }
 
 
-TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10"; DRY=0
+TARGET=""; SLUG=""; SCOPE=""; PHASES="coverage,surface,probes,recon,auth,hunt,chain,l6,validate,report,l10"; DRY=0; RESUME=0
 
 # ---- P0 SAFETY: operator stop switch (fail closed, never auto-resume) ----
 STOP_FILE="${HUNT_STOP_FILE:-/root/state/STOP}"
 export HUNT_STOP_FILE="$STOP_FILE"
+# R31: orchestrator.py (checkpoint-get/set) and child helpers inherit the DB path.
+export HUNT_DB="${HUNT_DB:-/root/state/hunt.db}"
 stop_check(){ if [ -f "$STOP_FILE" ]; then log "STOP file present ($STOP_FILE) — refusing to continue, no auto-resume"; exit 130; fi; }
 on_signal(){ log "STOP: signal received — halting; children terminated; no auto-resume"; touch "$STOP_FILE" 2>/dev/null; pkill -TERM -P $$ 2>/dev/null; exit 130; }
 trap on_signal INT TERM
@@ -46,6 +48,7 @@ while [ $# -gt 0 ]; do
     --exclusions) EXCL_FILE="$2"; shift 2;;
     --phases) PHASES="$2"; shift 2;;
     --dry-run) DRY=1; shift;;
+    --resume) RESUME=1; shift;;
     *) echo "unknown arg: $1"; exit 2;;
   esac
 done
@@ -54,6 +57,15 @@ done
 HA=/root/hackbot-architecture
 STATE=/root/state/recon/$SLUG; SURF=$STATE/surface; DEL=$STATE/delta; LOGD=$STATE/logs
 LOOPD=$STATE/loop
+if [ -f "$STOP_FILE" ]; then
+  _stopmsg="STOP file present ($STOP_FILE) — refusing to continue, no auto-resume"
+  printf '%s\n' "$_stopmsg" >&2
+  if [ -d "$STATE/logs" ]; then
+    printf '[%s] %s\n' "$(date '+%F %T')" "$_stopmsg" >> "$STATE/logs/pass-$(date +%Y%m%d-%H%M)-$SLUG.log"
+  fi
+  exit 130
+fi
+export L10_MONITOR_DIR="${L10_MONITOR_DIR:-$LOOPD/l10-monitor}"
 # ---- P0: scope/policy config must exist before ANY stage runs (fail closed) ----
 export HUNT_SCOPE_CONFIG="${HUNT_SCOPE_CONFIG:-$STATE/scope.json}"
 export HUNT_POLICY_CONFIG="${HUNT_POLICY_CONFIG:-$STATE/policy.json}"
@@ -85,6 +97,293 @@ flock -n 9 || { echo "a $SLUG pass is already running — exit 75"; exit 75; }
 
 log(){ echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 notch(){ bash "$HA/notch.sh" "$1" >/dev/null 2>&1 || echo "notch failed"; }
+
+# ---- R31 persistent checkpoints / opt-in resume (existing checkpoints table, unchanged schema) ----
+# LIFECYCLE:
+#   Key format: loop.<slug>.phase.<phase>  (per slug+phase, NO pass id).
+#   Storage: existing checkpoints(key,value,updated) table via orchestrator.py
+#            checkpoint-set / checkpoint-get. No new table, column or clear command.
+#   WRITE RULE: checkpoint-set <key> COMPLETE ONLY when the phase exits rc 0, this is
+#            NOT a dry run, AND loop/stage-status.json contains an entry for the mapped
+#            stage (explicit phase->stage map below) with status OK or COMPLETED.
+#            Phases whose stage status is SKIPPED/FAILED/BLOCKED/missing/malformed
+#            NEVER write COMPLETE.
+#   READ RULE: opt-in --resume only (default without --resume runs every phase as
+#            before). Reads orchestrator.py checkpoint-get and skips the phase ONLY
+#            when the strictly parsed value is exactly COMPLETE. MISSING/empty/
+#            malformed/unknown/non-COMPLETE/command error fails closed (phase executes).
+#            RESET (or any other value) is NOT COMPLETE and therefore executes.
+#   MANUAL RESET: once a full pass writes all phases COMPLETE, later --resume runs skip
+#            them until an operator explicitly resets/clears the keys using the
+#            existing orchestrator/sqlite mechanism, e.g.
+#              HUNT_DB=<db> python3 "$HA/orchestrator.py" checkpoint-set \
+#                loop.<slug>.phase.<phase> RESET
+#            or
+#              sqlite3 <db> "DELETE FROM checkpoints WHERE key LIKE 'loop.<slug>.phase.%'"
+#            There is NO automatic reset and NO new clear/reset command in Batch 1.
+phase_stage_name(){
+  case "$1" in
+    coverage) printf '%s' coverage;;
+    surface) printf '%s' surface;;
+    probes) printf '%s' probes;;
+    recon) printf '%s' recon;;
+    auth) printf '%s' auth;;
+    hunt) printf '%s' hunt;;
+    chain) printf '%s' chain;;
+    l6) printf '%s' l6;;
+    validate) printf '%s' validate;;
+    report) printf '%s' report;;
+    l10) printf '%s' l10;;
+    *) return 1;;
+  esac
+}
+ckpt_key(){ printf 'loop.%s.phase.%s' "$SLUG" "$1"; }
+# returns 0 ONLY when orchestrator checkpoint-get exits 0 AND value strictly parses to COMPLETE
+resume_phase_complete(){
+  local key out
+  key="$(ckpt_key "$1")"
+  [ -f "$HUNT_DB" ] || return 1
+  out=$(HUNT_DB="$HUNT_DB" python3 "$HA/orchestrator.py" checkpoint-get "$key" 2>/dev/null) || return 1
+  python3 - "$key" "$out" <<'PY'
+import sys
+key, out = sys.argv[1], sys.argv[2]
+# strict single-line parse: "<key> = <value> (updated <ts>)"
+if "\n" in out or "\r" in out:
+    sys.exit(1)
+prefix = key + " = "
+marker = " (updated "
+if not out.startswith(prefix):
+    sys.exit(1)
+rest = out[len(prefix):]
+if not rest.endswith(")"):
+    sys.exit(1)
+idx = rest.rfind(marker)
+if idx <= 0:
+    sys.exit(1)
+value = rest[:idx]
+updated = rest[idx + len(marker):-1]
+if marker in value or not updated:
+    sys.exit(1)
+sys.exit(0 if value == "COMPLETE" else 1)
+PY
+}
+stage_status_ok(){
+  local stage
+  stage="$(phase_stage_name "$1")" || return 1
+  python3 - "$LOOPD/stage-status.json" "$stage" <<'PY'
+import json, sys
+p, stage = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+stages = d.get("stages")
+if not isinstance(stages, dict):
+    sys.exit(1)
+entry = stages.get(stage)
+if not isinstance(entry, dict):
+    sys.exit(1)
+sys.exit(0 if entry.get("status") in ("OK", "COMPLETED") else 1)
+PY
+}
+checkpoint_maybe_set(){
+  local ph="$1" rc="${2:-1}" key stage
+  [ "$rc" -eq 0 ] || return 0
+  [ "$DRY" = 1 ] && { log "   checkpoint: dry-run — not writing for $ph"; return 0; }
+  stop_check
+  stage="$(phase_stage_name "$ph")" || { log "   checkpoint: unknown phase '$ph' — not writing"; return 0; }
+  if ! stage_status_ok "$ph"; then
+    log "   checkpoint: NOT written for $ph (stage-status '$stage' missing/malformed/not OK/COMPLETED)"
+    return 0
+  fi
+  key="$(ckpt_key "$ph")"
+  if HUNT_DB="$HUNT_DB" python3 "$HA/orchestrator.py" checkpoint-set "$key" COMPLETE >>"$LOG" 2>&1; then
+    log "   checkpoint: $key = COMPLETE"
+  else
+    log "   ERROR: checkpoint-set failed for $key"
+  fi
+  return 0
+}
+
+# ---- R40 resource-blocked marker contract (per-loopd workspace, fail-closed) ----
+R40_RESOURCE_FALLBACK=""
+R40_SKIP_RC=75
+
+r40_marker_path(){ printf '%s/.resource_blocked' "$LOOPD"; }
+
+r40_marker_create(){
+  local mp="${1:-$(r40_marker_path)}" rgout="${2:-}" rgrc="${3:-1}"
+  if R40_GATE_OUT="$rgout" R40_GATE_RC="$rgrc" python3 - "$mp" "$SLUG" "$LOOPD" "$$" "${PROBE_MAX_AGENTS:-4}" 2>/dev/null <<'PY'
+import datetime, json, os, re, sys, tempfile, time
+mp, slug, loopd, pid, max_agents = sys.argv[1:6]
+out = os.environ.get("R40_GATE_OUT", "")
+rc = str(os.environ.get("R40_GATE_RC", "1"))
+m = re.search(r"OVER:\s*([^\n]+)", out)
+over = [x.strip() for x in m.group(1).split(",") if x.strip()] if m else []
+if not over:
+    over = ["resource_threshold_exceeded:rc=" + rc]
+if not os.path.isdir(loopd) or os.path.islink(mp):
+    sys.exit(2)
+tmp = None
+try:
+    fd, tmp = tempfile.mkstemp(prefix=".resource_blocked.tmp.", dir=loopd)
+    os.close(fd)
+    os.chmod(tmp, 0o600)
+    data = {"version": 1, "kind": "resource_gate", "slug": slug,
+            "loopd": os.path.realpath(loopd), "pid": int(pid),
+            "created_epoch": int(time.time()),
+            "created_iso": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "max_agents": int(max_agents), "over": over, "source": "ops.py resources"}
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, mp)
+    sys.exit(0)
+except Exception:
+    try:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+    except Exception:
+        pass
+    sys.exit(4)
+PY
+  then
+    if [ -e "$mp" ] && [ ! -L "$mp" ]; then
+      log "   R40 RESOURCE BLOCK: marker written $mp (slug=$SLUG loopd=$LOOPD rc=$rgrc)"
+      R40_RESOURCE_FALLBACK=""
+      return 0
+    fi
+  fi
+  log "   R40 RESOURCE GATE ERROR: marker creation failed ($mp) — fail-closed"
+  R40_RESOURCE_FALLBACK="marker_create_failed"
+  return 1
+}
+
+r40_marker_remove(){
+  local mp; mp="$(r40_marker_path)"
+  if [ ! -e "$mp" ] && [ ! -L "$mp" ]; then
+    R40_RESOURCE_FALLBACK=""
+    return 0
+  fi
+  rm -f -- "$mp" >/dev/null 2>&1 || true
+  if [ -e "$mp" ] || [ -L "$mp" ]; then
+    log "   R40 RESOURCE GATE ERROR: marker removal failed ($mp) — preserving marker, fail-closed"
+    R40_RESOURCE_FALLBACK="marker_remove_failed"
+    return 1
+  fi
+  log "   R40 RESOURCE CLEAR: marker removed $mp"
+  R40_RESOURCE_FALLBACK=""
+  return 0
+}
+
+r40_gate_check(){
+  R40_BLOCK_REASON=""
+  if [ -n "${R40_RESOURCE_FALLBACK:-}" ]; then
+    R40_BLOCK_REASON="fail-closed fallback: ${R40_RESOURCE_FALLBACK}"
+    return 1
+  fi
+  local mp ttl st status reason
+  mp="$(r40_marker_path)"
+  if [ ! -e "$mp" ] && [ ! -L "$mp" ]; then
+    return 0
+  fi
+  ttl="${R40_MARKER_TTL:-900}"
+  st=$(python3 - "$mp" "$SLUG" "$LOOPD" "$ttl" 2>/dev/null <<'PY'
+import json, os, sys, time
+mp, slug, loopd, ttl = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    ttl = int(ttl)
+except Exception:
+    ttl = 900
+
+def emit(status, reason):
+    print(status + "|" + str(reason).replace("\n", " ")[:300])
+    sys.exit(0)
+
+def invalid(reason):
+    try:
+        age = time.time() - os.path.getmtime(mp)
+    except Exception:
+        age = 0
+    emit("INVALID_STALE" if age > ttl else "INVALID_BLOCK", reason + " age=%.0fs" % age)
+
+try:
+    if os.path.islink(mp):
+        emit("INVALID_BLOCK", "symlink marker not allowed")
+    if not os.path.isfile(mp):
+        emit("INVALID_BLOCK", "marker is not a regular file")
+    if os.path.getsize(mp) > 65536:
+        invalid("marker too large")
+    raw = open(mp, encoding="utf-8").read()
+except Exception as e:
+    emit("INVALID_BLOCK", "unreadable marker: " + type(e).__name__)
+try:
+    d = json.loads(raw)
+    if not isinstance(d, dict):
+        raise ValueError("not an object")
+except Exception:
+    invalid("malformed marker JSON")
+if d.get("version") != 1 or d.get("kind") != "resource_gate":
+    invalid("unsupported marker version/kind")
+if str(d.get("slug", "")) != slug:
+    invalid("marker slug mismatch")
+try:
+    if os.path.realpath(str(d.get("loopd", ""))) != os.path.realpath(loopd):
+        invalid("marker loopd mismatch")
+except Exception:
+    invalid("marker loopd invalid")
+if not isinstance(d.get("over"), list) or not d.get("over"):
+    invalid("marker over list missing")
+try:
+    ce = int(d.get("created_epoch")); pid = int(d.get("pid")); ma = int(d.get("max_agents"))
+    if ce <= 0 or pid <= 0 or ma <= 0:
+        raise ValueError("bad metadata")
+except Exception:
+    invalid("marker metadata invalid")
+now = time.time()
+if ce > now + 60:
+    invalid("marker timestamp in future")
+age = max(0, now - ce)
+over = ",".join(str(x) for x in d.get("over", [])[:4])
+if age > ttl:
+    emit("STALE", "stale resource marker age=%.0fs over=%s" % (age, over))
+emit("ACTIVE_BLOCK", "resource gate active: over=%s age=%.0fs ttl=%ss" % (over, age, ttl))
+PY
+  ) || st="INVALID_BLOCK|marker inspection failed"
+  st=$(printf '%s' "$st" | tail -n 1)
+  status="${st%%|*}"; reason="${st#*|}"
+  case "$status" in
+    ACTIVE_BLOCK)
+      R40_BLOCK_REASON="$reason"
+      return 1;;
+    STALE|INVALID_STALE)
+      local rgrc=0 rgout=""
+      rgout=$(python3 "$HA/ops.py" resources --max-agents "${PROBE_MAX_AGENTS:-4}" 2>&1) || rgrc=$?
+      printf '%s\n' "$rgout" >> "$LOG"
+      if [ "$rgrc" -ne 0 ]; then
+        R40_BLOCK_REASON="stale marker resource recheck over threshold ($reason)"
+        return 1
+      fi
+      if r40_marker_remove; then
+        log "   R40 RESOURCE RECOVERED: stale marker cleared after resource recheck OK ($mp)"
+        return 0
+      fi
+      R40_BLOCK_REASON="stale marker removal failed"
+      return 1;;
+    INVALID_BLOCK|FOREIGN_BLOCK|ERR|*)
+      R40_BLOCK_REASON="${reason:-marker blocked}"
+      return 1;;
+  esac
+}
+
+r40_skip_stage(){
+  local stage="$1" why="$2"
+  log "   [agent] $stage = SKIPPED (resource gate: $why)"
+  python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name "$stage" --status SKIPPED --detail "resource gate: $why" >/dev/null 2>&1
+  if [ "$stage" = "validate" ]; then touch "$LOOPD/.validate-failed"; fi
+}
 
 routing_block(){
   cat <<EOF
@@ -162,6 +461,10 @@ run_commandcode(){ timeout 2400 commandcode -p "$(cat "$1")" --tools-all --permi
 run_stage(){
   stop_check # run_stage <recon|hunt|chain|validate> <prompt-file> [turns]
   local stage="$1" pf="$2" turns="${3:-60}" rc=0
+  if ! r40_gate_check; then
+    r40_skip_stage "$stage" "$R40_BLOCK_REASON"
+    return "$R40_SKIP_RC"
+  fi
   if [ -n "${HUNT_NO_AGENT:-}" ]; then
     log "   [agent] $stage = DISABLED (HUNT_NO_AGENT) — failing closed"
     python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name "$stage" --status FAILED --detail "no agent available (HUNT_NO_AGENT)" >/dev/null 2>&1
@@ -439,29 +742,15 @@ PY
 
   # R02 provenance: every tuple records WHERE it was discovered (urls / js / crossjoin)
   if [ -s "$pdb/injectable-tuples.jsonl" ]; then
-    python3 - "$pdb/injectable-tuples.jsonl" "$pdb/provenance.jsonl" <<'PROV' >>"$LOG" 2>&1 || true
-import json, sys, datetime
-src, out = sys.argv[1], sys.argv[2]
-n = 0
-with open(out, "w") as fh:
-    for line in open(src, encoding="utf-8", errors="replace"):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            t = json.loads(line)
-        except Exception:
-            continue
-        fh.write(json.dumps({"ts": datetime.datetime.now().isoformat(),
-                             "host": t.get("host"), "path": t.get("path"),
-                             "param": t.get("param"), "method": t.get("method"),
-                             "carrier": t.get("carrier"),
-                             "source": t.get("source", "unknown"),
-                             "scope": t.get("scope", "unknown")}) + "\n")
-        n += 1
-print(f"provenance rows: {n}")
-PROV
-    log "   provenance: $(wc -l < "$pdb/provenance.jsonl" 2>/dev/null || echo 0) row(s)"
+    local prc=0
+    python3 "$HA/provenance_writer.py" --in "$pdb/injectable-tuples.jsonl" \
+      --out "$pdb/provenance.jsonl" >>"$LOG" 2>&1 || prc=$?
+    if [ "$prc" -ne 0 ]; then
+      failed=$((failed+1)); fails="${fails}provenance_rc_${prc} "
+      log "   provenance: FAILED rc=$prc"
+    else
+      log "   provenance: $(wc -l < "$pdb/provenance.jsonl" 2>/dev/null || echo 0) row(s)"
+    fi
   fi
 
   # 5. AUTHORIZATION + RACE (only when the operator supplied identities for this target).
@@ -537,11 +826,18 @@ except Exception:
   fi
 
   # R40 resource gate: never start agent stages on a saturated host
-  if ! python3 "$HA/ops.py" resources --max-agents "${PROBE_MAX_AGENTS:-4}" >>"$LOG" 2>&1; then
-    log "   RESOURCE GATE: host over threshold — skipping agent stages this pass"
-    : > "$LOOPD/.resource_blocked"
+  local r40rc=0 r40out=""
+  r40out=$(python3 "$HA/ops.py" resources --max-agents "${PROBE_MAX_AGENTS:-4}" 2>&1) || r40rc=$?
+  printf '%s\n' "$r40out" >> "$LOG"
+  if [ "$r40rc" -ne 0 ]; then
+    log "   RESOURCE GATE: host over threshold — writing resource-blocked marker"
+    if ! r40_marker_create "$(r40_marker_path)" "$r40out" "$r40rc"; then
+      failed=$((failed+1)); fails="${fails}r40_marker_create_failed "
+    fi
   else
-    rm -f "$LOOPD/.resource_blocked"
+    if ! r40_marker_remove; then
+      failed=$((failed+1)); fails="${fails}r40_marker_remove_failed "
+    fi
   fi
 
   # Surface candidates to the agent stages as LEADS they must reproduce, not re-discover.
@@ -726,7 +1022,10 @@ Cap 20 leads, most promising first. No intrusive tests here.
 $(routing_block)"
   printf '%s\n' "$p" > "$LOOPD/prompt-recon.txt"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage recon "$LOOPD/prompt-recon.txt" 60 || { log "   (recon non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} recon"; return 1; }
+  local r40_rc=0
+  run_stage recon "$LOOPD/prompt-recon.txt" 60 || r40_rc=$?
+  if [ "$r40_rc" -eq "$R40_SKIP_RC" ]; then log "   (recon skipped — resource gate)"; return 0; fi
+  if [ "$r40_rc" -ne 0 ]; then log "   (recon non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} recon"; return 1; fi
 }
 
 phase_hunt(){
@@ -759,7 +1058,10 @@ Append results to $CHAINS {ts,lead,request,response,control,observation,subclass
 $(routing_block)"
   printf '%s\n' "$p" > "$LOOPD/prompt-hunt.txt"
   [ "$DRY" = 1 ] && { log "   (dry-run: prompt written)"; return 0; }
-  run_stage hunt "$LOOPD/prompt-hunt.txt" 80 || { log "   (hunt non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} hunt"; return 1; }
+  local r40_rc=0
+  run_stage hunt "$LOOPD/prompt-hunt.txt" 80 || r40_rc=$?
+  if [ "$r40_rc" -eq "$R40_SKIP_RC" ]; then log "   (hunt skipped — resource gate)"; return 0; fi
+  if [ "$r40_rc" -ne 0 ]; then log "   (hunt non-zero — failing stage)"; PHASE_FAIL="${PHASE_FAIL:-} hunt"; return 1; fi
 }
 
 phase_chain(){
@@ -913,6 +1215,35 @@ phase_l10(){
        --allow "${HOSTS_FILE:-}" >>"$LOG" 2>&1; then
     local ns; ns=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(f\"validated={d['validated']} refused={d['refused']} learning={d['learning_written']}\")" "$LOOPD/l10-status.json" 2>/dev/null || echo "l10 done")
     log "   l10: $ns"
+    # ---- R32: central coverage monitor -> queue sync (fail-closed) ----
+    local mon_dir="$L10_MONITOR_DIR"
+    local mon_files="coverage.json dashboard.json gaps.jsonl skills.json feedback.jsonl recommendations.jsonl monitor-status.json snapshot.json"
+    local mon_present=0 mon_missing="" f
+    if [ -d "$mon_dir" ]; then
+      for f in $mon_files; do
+        if [ -f "$mon_dir/$f" ]; then
+          mon_present=$((mon_present+1))
+        else
+          mon_missing="${mon_missing}${f} "
+        fi
+      done
+    fi
+    if [ ! -d "$mon_dir" ] || [ "$mon_present" -eq 0 ]; then
+      log "   l10 monitor artifacts absent — queue sync skipped (not a failure)"
+    elif [ "$mon_present" -ne 8 ]; then
+      log "   ERROR: partial l10 monitor artifacts in $mon_dir (missing: $mon_missing) — queue sync failed closed"
+      python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l10 --status FAILED --detail "partial l10 monitor artifacts" >/dev/null 2>&1
+      return 1
+    else
+      local brc=0
+      python3 "$HA/l10_queue_bridge.py" sync --out-dir "$mon_dir" --loopd "$LOOPD" --db "$HUNT_DB" --skills-dir "$VSKILL" >>"$LOG" 2>&1 || brc=$?
+      if [ "$brc" -ne 0 ]; then
+        log "   ERROR: l10 queue bridge failed rc=$brc (stage FAILED)"
+        python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l10 --status FAILED --detail "l10 queue bridge failed rc=$brc" >/dev/null 2>&1
+        return 1
+      fi
+      log "   l10 queue sync: OK"
+    fi
     python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name l10 --status OK --detail "$ns" >/dev/null 2>&1
   else
     log "   ERROR: l10 feedback failed (stage FAILED)"
@@ -979,7 +1310,13 @@ RUN PROVENANCE: every validation record you write MUST include \"run_nonce\": \"
     PHASE_FAIL="${PHASE_FAIL:-} validate"
     return 1
   fi
-  run_stage validate "$LOOPD/prompt-validate.txt" 60 || { log "   (validate non-zero — failing stage)"; python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "validation agent stage failed" >/dev/null 2>&1; touch "$LOOPD/.validate-failed"; PHASE_FAIL="${PHASE_FAIL:-} validate"; return 1; }
+  local r40_rc=0
+  run_stage validate "$LOOPD/prompt-validate.txt" 60 || r40_rc=$?
+  if [ "$r40_rc" -eq "$R40_SKIP_RC" ]; then
+    log "   (validate skipped — resource gate; .validate-failed preserved fail-closed)"
+    return 0
+  fi
+  if [ "$r40_rc" -ne 0 ]; then log "   (validate non-zero — failing stage)"; python3 "$HA/l0l1.py" stage --loopd "$LOOPD" --name validate --status FAILED --detail "validation agent stage failed" >/dev/null 2>&1; touch "$LOOPD/.validate-failed"; PHASE_FAIL="${PHASE_FAIL:-} validate"; return 1; fi
 
   # L5.3: generic signer runs ONLY here (validation stage), after the independent validator wrote
   # reproduction/control evidence. Hunt/recon stages never sign. Auth records keep their L5.2 path.
@@ -1086,9 +1423,21 @@ PY
   bash "$HA/alert-only.sh" "$SLUG" >>"$LOG" 2>&1 || true
 }
 
+stop_check
 IFS=',' read -ra WANT <<< "$PHASES"
 log "=== $SLUG LOOP PASS START (target=$TARGET, phases=$PHASES) ==="
 for ph in "${WANT[@]}"; do
+  stop_check
+  if [ "$RESUME" = 1 ]; then
+    stop_check
+    if phase_stage_name "$ph" >/dev/null 2>&1 && resume_phase_complete "$ph"; then
+      log "   resume: phase '$ph' checkpoint COMPLETE — skipping"
+      continue
+    else
+      log "   resume: phase '$ph' checkpoint not COMPLETE — executing (fail closed)"
+    fi
+  fi
+  stop_check
   case "$ph" in
     recon|hunt|chain|validate)
       # Never run an agent stage while the estate is dropping our packets: the findings would be
@@ -1096,33 +1445,44 @@ for ph in "${WANT[@]}"; do
       if [ -f "$LOOPD/.blocked" ]; then log "   skipping phase '$ph' — edge block in effect (recovery: block-watch.sh)"; continue; fi;;
   esac
   case "$ph" in
+    recon|hunt|validate)
+      # R40: skip actual agent stages only; deterministic stages are not gated here.
+      if ! r40_gate_check; then
+        log "   skipping phase '$ph' — resource gate: $R40_BLOCK_REASON"
+        r40_skip_stage "$ph" "$R40_BLOCK_REASON"
+        continue
+      fi;;
+  esac
+  case "$ph" in
     coverage) CLASS=coverage;; surface) CLASS=recon;; probes) CLASS=injection;;
     recon) CLASS=recon;; auth) CLASS=authentication;; hunt) CLASS=injection;;
     chain) CLASS=logic;; validate) CLASS=validation;; report) CLASS=reporting;;
     l6) CLASS=api;; l10) CLASS=coverage;; esac
   export CLASS
+  ph_rc=0
   case "$ph" in
-    coverage) phase_coverage || PHASE_FAIL="${PHASE_FAIL:-} coverage";;
+    coverage) phase_coverage || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} coverage";;
     surface)
-      src=0
-      phase_surface || src=$?
-      if [ "$src" -eq 3 ]; then
+      phase_surface || ph_rc=$?
+      if [ "$ph_rc" -eq 3 ]; then
         log "   ABORT: surface BLOCKED (edge block) — skipping remaining phases"
         break
       fi
-      [ "$src" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} surface"
+      [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} surface"
       ;;
-    probes)   phase_probes || PHASE_FAIL="${PHASE_FAIL:-} probes";;
-    auth)     phase_auth || PHASE_FAIL="${PHASE_FAIL:-} auth";;
-    recon)    phase_recon || PHASE_FAIL="${PHASE_FAIL:-} recon";;
-    hunt)     phase_hunt || PHASE_FAIL="${PHASE_FAIL:-} hunt";;
-    chain)    phase_chain || PHASE_FAIL="${PHASE_FAIL:-} chain";;
-    validate) phase_validate || PHASE_FAIL="${PHASE_FAIL:-} validate";;
-    report)   phase_report || PHASE_FAIL="${PHASE_FAIL:-} report";;
-    l6)       phase_l6 || PHASE_FAIL="${PHASE_FAIL:-} l6";;
-    l10)      phase_l10 || PHASE_FAIL="${PHASE_FAIL:-} l10";;
-    *) log "   unknown phase '$ph'";;
+    probes)   phase_probes || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} probes";;
+    auth)     phase_auth || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} auth";;
+    recon)    phase_recon || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} recon";;
+    hunt)     phase_hunt || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} hunt";;
+    chain)    phase_chain || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} chain";;
+    validate) phase_validate || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} validate";;
+    report)   phase_report || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} report";;
+    l6)       phase_l6 || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} l6";;
+    l10)      phase_l10 || ph_rc=$?; [ "$ph_rc" -ne 0 ] && PHASE_FAIL="${PHASE_FAIL:-} l10";;
+    *) log "   unknown phase '$ph'"; ph_rc=1;;
   esac
+  stop_check
+  checkpoint_maybe_set "$ph" "$ph_rc"
   if [ -n "${PHASE_FAIL:-}" ]; then
     if [ "$ph" = "validate" ]; then
       log "   ABORT: validation failed — skipping remaining phases (fail-fast, L8.2)"
