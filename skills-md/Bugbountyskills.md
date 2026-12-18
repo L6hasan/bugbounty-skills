@@ -29001,3 +29001,255 @@ ERRATUM (same pass, append-only): the working request quoted in §17.1074 is `{"
 **Rule.** A CSRF guard checks the channel it was written for — an empty body can short-circuit it and an empty target can widen the action to everything.
 **Why it is a new general method.** Recorded CSRF entries are endpoints that never check; here the check exists and passes for one request shape.
 **Reproduced by us:** no — VERIFIED-BY-REPORT-BODY (reporter's code quotes).
+
+### §17.1171 - VALIDATION HAPPENS IN ONE ENDPOINT, THE SAVE HAPPENS IN ANOTHER: THE UPDATE CALL TRUSTS THAT THE CLIENT ONLY SUBMITTED WHAT THE VALIDATOR APPROVED — AND A "TRUSTED APP ID" IS A BEARER PERMISSION YOU CAN TYPE (Instagram Action Buttons, 3 x $5,000)
+
+**Source:** https://www.darabi.me/2026/09/how-i-de-anonymized-instagram-users.html (Pouya Darabi, 2026-09; relayed 2026-12-17) — read 2026-12-17.
+**Also known as:** split validation/save flow; client-side enforcement of server-side validation (CWE-602); validate-then-update trust gap; trusted-integration id as trust key.
+**Mechanism.** Instagram's flow was two requests: `POST /api/v1/business/instant_experience/ix_validate_url/` (`app_id`, `url`) checked "the supplied URL belonged to the allowed scope of the selected application"; a separate `POST /api/v1/accounts/update_business_info/` (`ix_url`, `ix_app_id`, `is_call_to_action_enabled`) stored it — and "did not repeat that validation … The server effectively trusted the client to only submit the URL that had previously passed validation." Direct-POSTing the update with Facebook's legitimate appointment `app_id` + an attacker URL made Instagram treat the destination as trusted: Linkshim was skipped and the viewer's identifier was appended to the navigation, then traded at `m.facebook.com/services_vertical/book_appointment/?…&user_id=` for name, email, phone. The first fix hid the option in the UI; sending the hidden app id directly restored it.
+**Detection signal.** Any UI that calls "validate/preview/check X" then "save X" as two requests; the second body carries an id plus a URL/price/coupon/recipient/permission; a validate response the client relays (`ok:true` you can flip in a proxy — the vendor will call that client tampering until you show the direct POST); a feature that skips a warning/interstitial for "trusted" partner/integration ids.
+**Impact.** Any self-service account → one direct POST → a viewer identifier arrives at your origin per click → a second public endpoint maps it to name/email/phone (PII de-anonymization at scale).
+**Transferable test.** Replay ONLY the save request, with a pair (trusted id + your value) that was never validated; then swap each id in the save body for a partner/premium object's id observed in the site. A 2xx plus changed trust behaviour (no interstitial, extra params) = the check was advice.
+**Rule.** A check in a validate endpoint is not enforcement — the endpoint that writes must re-derive every condition it trusts, and a "trusted app id" is a permission you can type by hand.
+**Why it is a new general method.** Recorded "UI check not enforced server-side" entries are a provider's verification gate; recorded "preview echoes the object" entries are read oracles; here the check and the write live in two different endpoints with no shared state.
+**Reproduced by us:** no — VERIFIED-BY-REPORT-BODY.
+
+### §17.1172 - A DOMAIN ALLOWLIST IS A LIST OF REFERRER HOPS: THE TOKEN WAS IN THE URL, SO WALK IT THROUGH A TRUSTED SUBDOMAIN THAT OMITS `Referrer-Policy` -> ALLOWLISTED REDIRECT -> ATTACKER HTML ON THE ALLOWLISTED CDN -> `document.referrer`
+
+**Source:** https://www.darabi.me/2026/09/how-i-de-anonymized-instagram-users.html (Pouya Darabi, 2026-09) — read 2026-12-17.
+**Also known as:** referrer-chain token recovery; post-fix allowlist bypass via weak referrer policy + CDN-hosted HTML.
+**Mechanism.** After the server-side fix required the URL to be on an allowlisted Facebook domain, the author scanned subdomains for hosts that did not enforce a restrictive referrer policy and found `fb.m.facebook.com/language.php?n=FACEBOOK_URL` (destination restricted to Facebook domains, but no policy stripping path/query). Chain: Instagram → `fb.m.facebook.com/language.php?n=…` → another Facebook redirect → `fbcdn.net`, where attacker-controlled HTML read `document.referrer`, recovering the identifier and re-invoking the PII endpoint. Same $5,000 as the original.
+**Detection signal.** A fix whose language is "only our domains" on a flow whose URL carries a token/identifier; any allowlisted subdomain taking a destination param (`n`, `next`, `redirect`); a missing `Referrer-Policy: no-referrer`/`strict-origin` on that hop (scan for it, don't assume); a CDN or user-content origin inside the allowlist; `origin-when-cross-origin` (leaks full path for same-origin next hops).
+**Impact.** Token recovered past the allowlist → the original PII/ATO oracle re-invoked.
+**Transferable test.** When a fix says "only our domains": enumerate same-ecosystem subdomains and flag those without a restrictive referrer policy; find a param-driven redirect on one; check whether a CDN/user-content origin is inside the allowlist and can host HTML; build the chain and read `document.referrer` there.
+**Rule.** A domain allowlist is a list of referrer hops — the URL token leaks through the weakest allowlisted page, and "same origin" stops binding once a redirect chain exists.
+**Why it is a new general method.** Recorded allowlist/open-redirect token-theft entries stop at the redirect itself; this one carries the secret forward through an allowlisted page's missing header into attacker HTML on an allowlisted CDN.
+**Reproduced by us:** no — VERIFIED-BY-REPORT-BODY.
+
+### §17.1173 - THE REJECTED CALLBACK'S DEBUG RESPONSE PRINTED THE EXPECTED HASH AND THE MERCHANT PASSWORD — THE VERIFIER IS A SIGNING ORACLE, SO FORGE A "PAID" NOTIFICATION (HikaShop CardSave, CVE-2026-149327, critical)
+
+**Source:** https://github.com/advisories/GHSA-6vfr-mppw-52w9 (HikaShop < 6.8.5, critical) — read 2026-12-17.
+**Also known as:** rejection-path secret leak; signing oracle from an error body; debug-mode payment forgery.
+**Mechanism.** "With the debug option enabled, the CardSave payment plugin returned the order data, the merchant password and the expected hash in the response to rejected payment notifications, allowing unauthenticated attackers to forge a valid notification and mark orders as paid." Send a deliberately invalid notification → read the rejection body → recompute/replay the hash over a payload that says paid → order marked paid with no money moved.
+**Detection signal.** A callback/notify/IPN endpoint whose reject/error body differs from a bare 400 (extra fields, a hash, a password, an order object, a stack trace with locals); plugin/module flags named `debug`, `test mode`, `verbose`, `sandbox`; `?debug=1`-style switches; a signature scheme that is not documented as HMAC over the raw body; rejected calls answered 200 with a body.
+**Impact.** Unauthenticated → any pending order marked paid → goods/credits released free (monetary, critical per the CNA).
+**Transferable test.** Send one mangled-signature request to every notify endpoint and `grep -Ei 'hash|sign|pass|secret|key|amount|order'` the body; then send the body with the value it echoed. Rule: a rejection path must never print the expected signature or the shared secret.
+**Rule.** If the verifier tells you what it expected, it is no longer verifying — it is signing.
+**Why it is a new general method.** Recorded fail-open MAC entries are signature-coverage gaps; recorded debug-response entries are preview/read oracles; this one leaks the signing material itself.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1174 - THE LOG MASKED THE SECRET AND THE REST API DID NOT: READ THE MODEL, NOT THE RENDER (`util.Secret` build properties, Buildbot CVE-2026-154385, anonymous on the default config)
+
+**Source:** https://github.com/advisories/GHSA-gppf-p7jp-xcrm (Buildbot ≤ 4.4.0rc1, high, CVSS 3.1 7.5 AV:N/PR:N/UI:N/C:H) — read 2026-12-17.
+**Also known as:** view-layer redaction vs raw property API; masked-in-log, plaintext-in-JSON.
+**Mechanism.** "users with build read access to retrieve plaintext secrets from build properties. Attackers, including anonymous users under the default www configuration, can query the builds properties REST API endpoints to obtain util.Secret values persisted unredacted by Properties.setBuildProperties()." The render layer prints `********`; the stored property dict does not.
+**Detection signal.** A log/UI that prints `********`/`[REDACTED]` for a value the build also sets as a property/env; a JSON/XML/GraphQL sibling endpoint carrying the raw property dictionary (`/builds/<id>`, `/properties`, `?as_json`, exports); secret wrappers that only redact `__str__`/`__repr__`; anonymous-allowed `www`/guest auth config.
+**Impact.** Anonymous (default config) → every secret the build touched → push/deploy tokens → supply chain.
+**Transferable test.** When a platform shows `********`, fetch the same object from every sibling API and diff for the mask; confirm with a dummy secret you set yourself.
+**Rule.** Redaction in the render layer is not redaction — the secret lives in the model, so read the model.
+**Why it is a new general method.** Recorded secret-disclosure entries are leaked-in-response or leaked-in-log; here the log is masked and the machine-readable twin is not.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1175 - THE IMPORTER STORES A "SOURCE PATH" FOR LATER SERVING: AN UNAUTHENTICATED XML IMPORT IMPORTS `/configuration.php` AND HANDS IT BACK AS A DOWNLOADABLE OBJECT (Dropfiles CVE-2026-146807)
+
+**Source:** https://github.com/advisories/GHSA-ppr3-qg32-p329 (Dropfiles 1.0.0-6.5.18, high, CVSS v4.0 AV:N/PR:N/UI:N/VC:H) — read 2026-12-17.
+**Also known as:** LFI-to-artifact; import-then-download path injection; blind file read converted into a served object.
+**Mechanism.** "The XML import tasks lacked permission checks and read the download link of imported file entries from arbitrary local paths, allowing unauthenticated attackers to import server files such as configuration.php as downloadable files." The XML's file entry names a path → the importer persists a file record pointing at it → the record's own download route streams the file.
+**Detection signal.** Any import/restore/migrate task (XML, CSV, JSON, WXR, OPML, zip) with a field named path/source/link/download_link; a task controller reachable without a session (`option=com_…&task=…`); file-manager components whose items hold a link/file attribute; an import that creates items rather than returning content.
+**Impact.** Unauthenticated → read `configuration.php` (DB creds + Joomla secret) → admin hash / session signing → site takeover.
+**Transferable test.** On each import task, use each field twice — once as a URL you control (does the server fetch it?) and once as a local path (`/etc/passwd`, `../../configuration.php`, `file:///etc/passwd`) — then fetch the created record.
+**Rule.** An importer that stores a source path for later serving turns a blind LFI into a plain download.
+**Why it is a new general method.** Recorded LFI entries read through a parameter; recorded SSRF "import from URL" entries fetch remote URLs; here the import persists the path as an object attribute and the object's download route is the exfil channel.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1176 - THE ESCAPED VALUE WAS THE REPLACEMENT ARGUMENT OF `preg_replace`: THE BACKSLASH IS CONSUMED AND THE ESCAPE IS REVERTED (Visforms CVE-2026-149330, critical)
+
+**Source:** https://github.com/advisories/GHSA-2vvf-g72v-mm3h (Visforms 1.0.0-5.6.6 / 6.0.0-6.2.3 / 6.3.0; critical) — read 2026-12-17.
+**Also known as:** second-order un-escaping; incomplete-fix reversal; replacement-template injection.
+**Mechanism.** "The fix for CVE-2026-129402 was incomplete: escaped values of input placeholders in SQL field statements were inserted as regular expression replacement text, which could revert the escaping and allowed unauthenticated attackers to inject SQL through the public reload task." The value is escaped, then passed as the replacement argument of `preg_replace`; PHP processes backslashes and `$n` in that argument (`\\` → `\`), so the escape it was given is eaten and the quote becomes live again. The placeholder substitution runs from the unauthenticated public reload task.
+**Detection signal.** A fix that added escaping around string-interpolated SQL where the interpolation is `preg_replace` / `preg_replace_callback`, `re.sub`, `String.replaceAll`; placeholders inside stored SQL statements; public reload / next-step task routes; advisories saying "the fix for CVE-XXXX was incomplete".
+**Impact.** Unauthenticated SQL injection — the class the earlier fix claimed to close.
+**Transferable test.** Wherever a fix added escaping, send values ending in a backslash plus a quote (`abc\`, `abc\'`, `$1'`, `\1'`) and inspect the final query; if the escape disappears at the replacement step, the fix is invertible.
+**Rule.** The replacement argument of `preg_replace` is a template, not data — never put an escaped value in it; use `preg_replace_callback` or a parameterized query.
+**Why it is a new general method.** Recorded `preg_replace` entries concern PATTERNS (sanitizer bypass); this is the replacement ARGUMENT un-escaping attacker data after the escape was applied.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1177 - THE VERIFIER READ `expires` FROM THE FIRST `Signature-Input` MEMBER, NOT THE LABEL IT VERIFIED: PREPEND A PARAM-LESS MEMBER AND REPLAY AN EXPIRED SIGNED REQUEST (HTTP::Message::Signature CVE-2026-154241)
+
+**Source:** https://github.com/advisories/GHSA-jf3p-hw5j-jw9p (HTTP::Message::Signature 0.2.1 before 0.2.4, Perl; severity unknown) — read 2026-12-17.
+**Also known as:** RFC 9421 member-label confusion; structured-field position-vs-label lookup.
+**Mechanism.** "check_signature reads the expires parameter from the first Signature-Input member, not from the member for the label being verified. A client can place a member without an expires parameter in front of an expired signature, and the expiry test passes." `Signature-Input: decoy=("@method");created=1, real=("@method");created=…;expires=…` with `Signature: real=:b64:` — expiry is read from `decoy` (absent) while the signature is checked against `real`.
+**Detection signal.** HTTP Message Signatures (`Signature` + `Signature-Input`) or any multi-member structured-field header (`Digest`, webhook signatures with multiple `v1=` members); a verifier that resolves params by index/first match; replay protection resting on `expires`/`created`/`nonce`.
+**Impact.** Expired-signed-request replay → integrity / authorization bypass (precondition: attacker captured one signed request).
+**Transferable test.** Build a request with two labelled members — decoy first (no `expires`/`created`) and the captured real one second — and replay after expiry; also test the real member first as control.
+**Rule.** With multi-member structured headers, test that the verifier resolves parameters through the SAME label it verified, never by position.
+**Why it is a new general method.** No recorded HTTP-message-signature entry; the shape generalises to every webhook/signature verifier that parses a multi-member header.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1178 - A TENANT-CONTROLLED RESOURCE REFERENCE MADE THE OPERATOR READ A SECRET FROM ANOTHER NAMESPACE AND SEND IT TO THE TENANT'S OWN ENDPOINT (3scale Operator CVE-2026-154632, critical 9.9)
+
+**Source:** https://github.com/advisories/GHSA-r8x9-hh5v-7j45 (CVE-2026-154632, 3scale Operator; CVSS 3.1 9.9, AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H) — read 2026-12-17.
+**Also known as:** operator confused deputy; CRD ref+endpoint exfil.
+**Mechanism.** "Tenant-controlled resource references can make the operator read credentials from another namespace and send them to a tenant-selected endpoint, including through Tenant master credential configuration. Other audit paths involve restore ServiceAccounts with Secret and Pod-exec permissions, backup references and workload images." The tenant CRD holds both a Secret ref and a destination URL; the operator resolves the ref with cluster-scoped RBAC without a same-namespace check and uses the secret as the credential for the URL the tenant supplied.
+**Detection signal.** Operator CRDs with `secretRef` / `credentialsSecret` / `backupRef` / `restoreServiceAccount` / `image` / `externalURL` fields; cluster-scoped controller RBAC; docs saying the operator syncs tenant credentials to an admin portal.
+**Impact.** Low-privileged tenant (PR:L) reads any Secret the operator can read and receives it at an attacker listener; restore ServiceAccount with Secret + Pod-exec → cluster escalation.
+**Transferable test.** For every CRD with a secret/ref plus URL field, create the object in namespace A referencing a dummy Secret in namespace B and a listener you control; see whether the operator reads across namespaces and calls your URL with the value.
+**Rule.** A controller must resolve tenant references only inside the tenant's namespace, and never pair an operator-held credential with a tenant-supplied destination.
+**Why it is a new general method.** Recorded Kubernetes material does not cover the ref+endpoint pair turning an operator into a read-and-send proxy.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1179 - AN ANNOTATION ON A TENANT OBJECT CHOSE THE VICTIM NAMESPACE: THE OPERATOR WROTE AN `ImageStreamImport` THERE AND OVERWROTE THE TAG THE VICTIM DEPLOYS (quay-bridge-operator CVE-2026-85466, 7.7; Artemis scaledown CVE-2026-154639, 8.4)
+
+**Source:** https://github.com/advisories/GHSA-4x75-wf8m-4p5p (quay-bridge-operator, CVSS 3.1 7.7) and https://github.com/advisories/GHSA-f8gj-rg9g-p24p (ActiveMQ Artemis Operator scaledown controller, CVSS 3.1 8.4) — read 2026-12-17.
+**Also known as:** annotation-selected cross-namespace write; operator supply-chain tag overwrite.
+**Mechanism.** quay-bridge: "A low-privileged tenant can exploit this by manipulating a Build object's annotation. This manipulation allows the operator to create an ImageStreamImport in a victim namespace, overwriting the victim's ImageStreamTag with an attacker-controlled image … deployments or builds referencing the overwritten tag will pull and run the malicious image." Artemis: "Tenant-controlled annotations can select a StatefulSet in another namespace and cause RBAC writes or drain Pod creation there … may also delete foreign PVCs. A separate configuration can make a drain Pod use the operator's own identity." The reconcile loop reads namespace/workload identity from `obj.Annotations[...]` and acts with the operator's own rights.
+**Detection signal.** An operator reading `Annotations[...]` / `Labels[...]` for a namespace, image, tag or StatefulSet name; annotation keys containing `namespace`, `target`, `imageStream`, `statefulset`; cleanup/finalizer helpers creating RBAC bindings or pods; operators named bridge/connector that copy resources across namespaces.
+**Impact.** Tenant (PR:L) → write in a foreign namespace (I:H): victim image tag replaced with attacker image → supply-chain code execution; or a pod running with the operator's identity → cluster credentials.
+**Transferable test.** In a lab cluster create the tenant object once per annotation key naming a second namespace you own; watch the API audit log for creates there and for pods using the operator's ServiceAccount.
+**Rule.** Namespace and workload identity from annotations are attacker input — reconcile only inside the object's own namespace, and never create a pod that carries the operator's identity.
+**Why it is a new general method.** Recorded Kubernetes entries do not include annotation-derived namespace selection as the write primitive; the terminal is an image-tag overwrite (supply chain).
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1180 - THE TOKEN ENDPOINT GAVE ITS CSRF TOKEN TO ANYONE, THE SERVLET ATTACHED ITS OWN CREDENTIALS TO A LOCKED GeoServer, AND `VIEWPARAMS=<n> OR true` WITH SPACES AND LETTERS IS SQL; THE COUNT IS THE ORACLE (NASA GLOBE GeoSvc, P3 accepted, eight requests)
+
+**Source:** https://arjunjaincs.medium.com/eight-requests-finding-a-blind-sql-injection-in-nasas-globe-staging-server-2b4117355f3c (Arjun Jain, 2026-12-17; report "Unauthenticated blind SQL injection in GLOBE GeoSvc GetFeatureHits via VIEWPARAMS horizon", submitted 2026-11-27, accepted and fixed) — read 2026-12-17.
+**Also known as:** proxy-credential forwarding + SQL-view parameter with punctuation-only blocklist; anonymous CSRF token.
+**Mechanism.** `GET /GLOBE/SaveSearchFilterSvc?mode=token` returns `{"csrfToken":"v1...."}` with no cookie or session. `/geoserver/wfs?...GetCapabilities` returns 401 `Basic realm="GeoServer Realm"`, yet `GET /GLOBE/GeoSvc?mode=GetFeatureHits&csrfToken=$TOK&typeName=cite:dv_air_temps` returns a `wfs:FeatureCollection` — the servlet authenticates to GeoServer server-side and runs the caller's `typeName`/`CQL_FILTER`. The layer's SQL view substitutes `VIEWPARAMS=horizon:1` unquoted into `WHERE horizon = <value>`; the view's regexp blocks quotes, `=`, `.`, `-`, `"` and comments but allows letters and spaces: `horizon:1` → 2743, `horizon:1 OR true` → 6495, `horizon:1 AND false` → 0, `horizon:a` → PostgreSQL error `column "a" does not exist Position: 239`. Result is a boolean count oracle (resultType=hits fixed, no rows).
+**Detection signal.** A servlet/proxy whose sibling backend answers 401 while the proxy returns data; a token route reachable with no session that the proxy checks only for presence; layer names in the app's own JS; `VIEWPARAMS` / `CQL_FILTER` / `typeName`; an OWS ExceptionReport or SQL parser text inside HTTP 200; filters that block punctuation but accept spaces and letters.
+**Impact.** Unauthenticated (PR:N) blind SQLi over a backend PostgreSQL via server-side credentials; validated P3 with "aggregate counts only" as the stated ceiling.
+**Transferable test.** On any proxy in front of a locked geo/BI/report backend: (a) call the token route with no cookies, (b) replay a data call with that token and no session, (c) for every integer parameter try `<n> OR true` and `<n> AND false` and compare counts; compare the backend's 401 with the proxy's 200.
+**Rule.** A validator that blocks punctuation is not a validator — SQL is made of letters and spaces; a token issued to anonymous is an identity, not an authorization.
+**Why it is a new general method.** The prior GLOBE entry covers the CQL_FILTER partial-auth split; this adds the anonymous token route, the credentialed proxy into a fully locked backend, and the SQL-view parameter + substring-blocklist + count oracle.
+**Reproduced by us:** no — UNVERIFIED (read only; host not contacted).
+
+### §17.1181 - THE MODERN PATH 404s BUT `?legacy=true` REACHES THE TOMBSTONE: DELETED/PRIVATE OBJECT METADATA RETURNED ANONYMOUSLY IN A 200 WITH A 410 INSIDE IT
+
+**Source:** https://infosecwriteups.com/hunting-ghost-data-the-story-behind-a-legacy-flag-nobody-noticed-a94df56692f6 (okBoss, 2026-12-17; platform redacted, fixed) — read 2026-12-17.
+**Also known as:** legacy-flag resurrection; deleted-object metadata disclosure; tombstone read path.
+**Mechanism.** The public page says the video is deleted; `GET /metadata/video/<id>.json` on the player host returns 404, but `GET /metadata/video/<id>.json?legacy=true` returns 200 with `X-…-Metadata-Cache: miss` and a body containing `"error":{"title":"Content deleted.","status_code":410}` alongside `"title"`, `"duration"`, `"private":true` and `"owner":{username, screenname, url, country, created_time}` — anonymous, no account.
+**Detection signal.** Deprecated query flags (`legacy`, `v1`, `old`, `compat`, `include_deleted`, `withDeleted`, `raw=1`) in client JS or old mobile builds; a metadata endpoint on a different host from the render endpoint; `410 Gone` text inside a 200 JSON body; tombstones kept for caching and served by a handler that skips the visibility predicate.
+**Impact.** Anonymous enumeration of deleted/private objects' owner PII and metadata — info disclosure with a one-request PoC.
+**Transferable test.** Take an object you own, delete or privatize it, capture the 404, then replay every read endpoint (metadata, player, feed, oEmbed) with `?legacy=true`, `?include_deleted=true`, `?v=1` and diff status/body.
+**Rule.** Deletion is enforced per route — a legacy parameter that switches the handler also switches which visibility filter runs.
+**Why it is a new general method.** No recorded entry covers a legacy query flag on a sibling metadata host as the soft-delete bypass primitive.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1182 - THE INSTALLER AGENT POLLS A PLAIN-HTTP API FOR THE "NEXT STEP" AND THEN EXECUTES IT: WHOEVER IS ON THE PATH ANSWERS THE POLL (assisted-service CVE-2026-93692, high 7.6)
+
+**Source:** https://github.com/advisories/GHSA-5pcp-c266-h73x (CVE-2026-93692, assisted-service agent-based installer; CVSS 3.1 7.6, AV:A/AC:H/PR:H/UI:N/S:C/C:H/I:H/A:H) — read 2026-12-17.
+**Also known as:** plaintext polled command channel; MITM on the bootstrap agent.
+**Mechanism.** "In the agent-based installer, the connection from the agents to the assisted-service API is over plain HTTP. The agent polls the server for the 'next step' to run and then executes it. In a Man-in-the-Middle (MitM) scenario, an attacker could be able to run commands to the host system by abusing the 'next step' workflow."
+**Detection signal.** Provisioning/registration daemons polling `http://` for instructions; ignition/kickstart/cloud-init snippets fetched unsigned; "next step"/"task"/"instructions" JSON consumed by a root agent; management traffic still HTTP while the UI is HTTPS.
+**Impact.** Adjacent-network attacker runs commands as root on an enrolling host — host RCE / bootstrap takeover.
+**Transferable test.** Find the agent's poll route, note scheme and whether the response is signed; in a lab answer the poll with `touch /tmp/hermes-canary` and watch for execution.
+**Rule.** Any agent that executes a polled "next step" is a remote-command API — plaintext or unsigned means RCE for whoever is on the path.
+**Why it is a new general method.** No recorded entry covers an installer agent executing polled commands over plaintext.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1183 - THE EXTENSION CHECK LOOKED AT ONLY PART OF THE NAME, THE UPLOAD FOLDER IS SERVED BY URL, AND SHARED DOCUMENTS CAN BE REWRITTEN BY ANY MEMBER (JoomCRM documents CVE-2026-149332, high)
+
+**Source:** https://github.com/advisories/GHSA-hxf3-r673-5gg8 (CVE-2026-149332, JoomCRM 1.0.0-6.4.9; high) — read 2026-12-17.
+**Also known as:** substring-extension bypass upload; shared-document overwrite.
+**Mechanism.** "The documents feature did not prevent path traversal, checked only a part of the file extension, allowed shared documents to be changed by other members and stored documents in a folder accessible by URL." `x.php.jpg` / `x.jpg.php` passes a validator that inspects one segment/substring; `../` in the filename escapes the folder; whatever lands under the web-served directory is parsed.
+**Detection signal.** Extension checks using `strpos`/`substr`/first dotted segment/`pathinfo` before normalization; double extensions accepted in either order; filename concatenated into a path without `basename()`; uploads served directly from `/media`, `/uploads`, `/images`; a shared-documents feature where a non-owner can replace the stored file.
+**Impact.** Low-role member writes an executable web file (RCE) or overwrites other members' shared documents.
+**Transferable test.** Upload one harmless file with both double-extension orders and a `../` filename, then GET the path (200 = write); then upload as member A and have member B replace the same shared document id.
+**Rule.** Normalize the name, allow only the FINAL extension, and never let a shared-object ACL permit any member to rewrite another's file.
+**Why it is a new general method.** The upload family is heavily recorded, but the substring-extension check combined with the shared-document overwrite in one feature is new.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1184 - THE ORM'S OWN RAW-CONDITION ARRAY ARRIVES AS A QUERY PARAMETER (`conditions[]`), AND THE PAGINATOR RUNS THE MAIN SELECT BEFORE THE COUNT (baserCMS CVE-2026-59872, CVSS 9.1)
+
+**Source:** https://github.com/advisories/GHSA-w8m6-r35w-9xrq (CVE-2026-59872, baserCMS <=5.2.9, CVSS 9.1) — read 2026-12-18.
+**Also known as:** CakePHP `conditions[]` injection; sort/direction/conditions query-param SQLi.
+**Mechanism.** `getQueryParams()` is passed whole into `UploaderFilesService::createAdminIndexConditions()`, which takes `$params['conditions']` and hands the raw array to `Query::where()`. `conditions[]=1=IF(1=1,SLEEP(5),0)` evaluates per row (advisory: 21.11 s across 2 rows); `UNION SELECT ... INTO OUTFILE` runs in the main SELECT before the paginator's COUNT throws, so the file is written even though the response is 500.
+**Detection signal.** `conditions[0]=`, `conditions[]=`, `where[]=`, `order[]=`, `sort=`, `direction=` on a JSON list endpoint with `?page=` pagination.
+**Impact.** Authenticated admin API (PR:H) → whole-DB read incl. password hashes, file write where FILE privilege exists.
+**Transferable test.** Compare `?conditions[]=1=1` with `?conditions[]=1=0` counts; if they differ, time `?sort=IF(1=1,SLEEP(5),id)`; a 500 is not failure — check the side effect.
+**Rule.** An internal ORM construct reappearing as a query parameter is raw SQL with a JSON wrapper on it.
+**Why it is a new general method.** Framework-internal raw-condition array as the injection vehicle plus the paginator ordering quirk that lets a write land before the error.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1185 - THE THUMBNAIL PROXY RETURNS THE UPSTREAM `Content-Type` AND BODY VERBATIM, SO AN INGESTED SVG RENDERS AS A DOCUMENT IN THE API ORIGIN (openverse #4203838, high)
+
+**Source:** https://hackerone.com/reports/4203838 (disclosed 2026-12-17) — read 2026-12-18.
+**Also known as:** upstream Content-Type reflection; SVG-through-proxy stored XSS; proxy SSRF read primitive.
+**Mechanism.** For SVG the proxy fetches `Image.url` (provider-supplied, unvalidated `TextField`) and answers with the upstream `Content-Type` and body, no `Content-Disposition`, no CSP, no sanitization. Attacker-influenced provider files (PhyloPic etc.) are ingested verbatim; `GET /v1/images/{id}/thumb/` is anonymous.
+**Detection signal.** Any image/thumbnail/oembed/favicon proxy echoing upstream `Content-Type`; SVG not rasterized; provider ingestion storing arbitrary URLs.
+**Impact.** Anonymous → same-origin script execution (High) + internal HTTP read.
+**Transferable test.** Point one record at a file you host returning `image/svg+xml`, read the proxy response headers; no `Content-Disposition: attachment` and echoed `Content-Type` = document rendering.
+**Rule.** A proxy that copies upstream headers inherits upstream's content type — and the attacker chooses upstream.
+**Why it is a new general method.** Content-Type reflection as the XSS vehicle rather than HTML reflection.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1186 - THE INSTALLER WRITES UNESCAPED POST VALUES INTO A WEBROOT PHP FILE AND NEVER CHECKS THE FILE HAS CONTENT (RackTables CVE-2026-74910, critical 9.9)
+
+**Source:** https://github.com/advisories/GHSA-x28p-fjhg-8xmh (CVE-2026-74910) — read 2026-12-18.
+**Also known as:** re-runnable installer config PHP injection.
+**Mechanism.** Verbatim: `init_config()` "stores user-provided MySQL/MariaDB connection parameters into ... wwwroot/inc/secret.php, but does not escape the parameter values, which enables injection of PHP code into the file"; and "does not check whether the file already has any contents", so the installer can be walked again to overwrite a live config.
+**Detection signal.** `/install.php`, `/setup/`, `?install=1` still answering; config file inside the webroot; DB params in POST; no CSRF token.
+**Impact.** Unauthenticated (PR:N) → PHP code execution as the webserver user.
+**Transferable test.** GET the installer; submit one value with a quote and `<?php /*`; fetch the config path — a parse error proves your string is in PHP source.
+**Rule.** A setup script that writes a PHP config from POST values and stays callable after setup is an unauthenticated code-write.
+**Why it is a new general method.** The overwrite half: the writer checks input, never existence.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1187 - THE TEMPLATE DISPATCHER TAKES THE SERVER-SIDE BEAN NAME FROM THE REQUEST, AND ONE BEAN EVALUATES A `script` AS JAVA (Landray OA CVE-2022-51036, critical 9.8, in the wild)
+
+**Source:** https://github.com/advisories/GHSA-3wp7-gr28-4pjw (CVE-2022-51036; Shadowserver saw exploitation 2026-06-26) — read 2026-12-18.
+**Also known as:** `s_bean` bean-name dispatch; formula-engine RCE.
+**Mechanism.** `POST /data/sys-common/treexml.tmpl` with `s_bean=ruleFormulaValidate` and `script=<Java>` — the bean is selected from the request without auth and the formula validation engine evaluates `script`.
+**Detection signal.** Generic `*.tmpl`/`*.do`/`*.action` dispatchers with `s_bean`/`action`/`bean`/`method`/`service`; `script=`/`expression=`/`el=`; Chinese OA/ERP products.
+**Impact.** Unauthenticated → OS commands as the app server.
+**Transferable test.** Name the bean from the product's own code, set `script` to a harmless property read, then to `Runtime.getRuntime().exec("id")`.
+**Rule.** When the request names the server-side bean, every bean in the application is an endpoint.
+**Why it is a new general method.** Bean-name-from-request dispatch into an expression evaluator.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1188 - OIDC ACCOUNT LINKING ON AN UNVERIFIED EMAIL AND ON ANY CLAIM VALUE ACROSS PROVIDERS (Octopus Server CVE-2026-153381 + CVE-2026-153382, high)
+
+**Source:** https://github.com/advisories/GHSA-8w72-29fm-32wv and https://github.com/advisories/GHSA-r9gq-x23q-r7ch — read 2026-12-18.
+**Also known as:** email_verified ignored by the RP; claim-type-agnostic identity matching.
+**Mechanism.** Verbatim: a sign-in "could be matched to an existing Octopus user by email address even when the identity provider marked that email address as unverified"; and a match happened when "a value in the sign-in token equalled any value stored on that user's logins, whatever the claim type or the identity provider that stored it" (e.g. `preferred_username` at one IdP == another user's email from another provider). Fix: match only same claim type for same provider, subject/object-ID first; refuse inactive users and service accounts.
+**Detection signal.** Linking by email without `email_verified`; multiple IdPs share one value list; no subject-first matching.
+**Impact.** PR:L (an account at one configured IdP) → session as any matched user incl. inactive users and service accounts.
+**Transferable test.** Sign in with an IdP account whose email equals a second account's email and is unverified; with two IdPs, set `preferred_username` to a value from the other provider and see whether identities merge.
+**Rule.** Email is a claim, not an identity; an "any value == any value" login lookup is a shared-identity oracle.
+**Why it is a new general method.** RP honoring `email_verified: false` and cross-claim/cross-provider value collision.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1189 - THE LDAP SIMPLE BIND WITH AN EMPTY PASSWORD IS AN "UNAUTHENTICATED BIND" AND THE SERVER ANSWERS SUCCESS (vertx-auth-ldap CVE-2026-153857, critical)
+
+**Source:** https://github.com/advisories/GHSA-qpgm-cxfv-23pc (CVE-2026-153857) — read 2026-12-18.
+**Also known as:** RFC 4513 §5.1.2 unauthenticated bind accepted as login.
+**Mechanism.** `LdapAuthentication.authenticate` does not reject an empty password; it binds with the submitted username and `""`; per RFC 4513 an LDAP server accepting a simple bind with a name and no password answers success without checking any password; the provider returns a `User` on bind success.
+**Detection signal.** LDAP-backed login, blank `password=` accepted client-side, Vert.x `vertx-auth-ldap`; LDAP server allowing anonymous bind.
+**Impact.** Sign in as any user without a password (when the LDAP server allows unauth binds).
+**Transferable test.** Submit `username=<victim>&password=` (empty, not omitted) vs absent vs wrong-password baseline; 200/session on empty = the path.
+**Rule.** An empty credential is not a credential — reject before the bind.
+**Why it is a new general method.** The LDAP unauthenticated-bind rule as a framework-level auth bypass.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1190 - A CLASS NAME FROM THE CALLER IS INSTANTIATED BEFORE THE AUTHORIZATION CHECK (IBM Content Cortex CVE-2026-125290, CVSS 8.8, CWE-470)
+
+**Source:** https://github.com/advisories/GHSA-rvjr-wf8h-58gc / https://www.ibm.com/support/pages/node/7300914 (CVE-2026-125290) — read 2026-12-18.
+**Also known as:** unsafe reflection; pre-authorization instantiation.
+**Mechanism.** Verbatim: "An attacker could supply an arbitrary class name that is instantiated before authorization checks are performed, potentially resulting in code execution."
+**Detection signal.** `className`/`type`/`@class`/`$type`/`impl`/`handler` in a request body; 500 with `ClassNotFoundException`; the handler object is constructed before the authz check.
+**Impact.** PR:L → RCE on the application server.
+**Transferable test.** Send a non-existent class name and read the error; then an existing class with an observable constructor side effect or a known gadget.
+**Rule.** If your string picks a class, the class is your code — the later auth check never mattered.
+**Why it is a new general method.** The ordering atom: instantiation before authorization.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1191 - THE SQL TAGGED TEMPLATE TRUSTS ANY OBJECT WITH `text` AND `values` — A CRAFTED JSON BODY IS A "TRUSTED SQL FRAGMENT" (@remix-run/data-table CVE-2026-154719, CVSS 9.8)
+
+**Source:** https://github.com/advisories/GHSA-mq2h-gppf-hx62 (CVE-2026-154719) — read 2026-12-18.
+**Also known as:** duck-typed trusted SQL fragment; JSON type confusion into a query helper.
+**Mechanism.** Verbatim: the sql tagged-template helper "treats any object with text and values properties as a trusted SQL fragment. Unauthenticated attackers can send a crafted JSON request body that is interpolated into sql or passed to db.exec() to inject SQL".
+**Detection signal.** Node/TS app using a tagged SQL helper or query builder with `SQL`/`Raw` wrapper objects; JSON reaching the helper; `{"text": ..., "values": ...}` body shape.
+**Impact.** PR:N → DB read/modify/delete.
+**Transferable test.** Replace a scalar JSON value with `{"text":"' OR 1=1 -- ","values":[]}` and watch for raw-SQL error or row-count change.
+**Rule.** Trusted-type markers must be unforgeable (class/Symbol identity), never structural — JSON can shape any object.
+**Why it is a new general method.** Structural trusted-fragment acceptance as the injection primitive.
+**Reproduced by us:** no — UNVERIFIED.
