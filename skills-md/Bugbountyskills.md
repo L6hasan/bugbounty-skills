@@ -29433,3 +29433,231 @@ ERRATUM (same pass, append-only): the working request quoted in §17.1074 is `{"
 **Rule.** If a widget/admin component is addressable by a query parameter, the page's auth is not its auth.
 **Why it is a new general method.** Portal portlet addressing by request parameter re-invokes a component outside the page controller that enforced authentication.
 **Reproduced by us:** no — UNVERIFIED.
+
+### §17.1207 - THE FILTER CLASSIFIED A REQUEST BY THE RAW URI EXTENSION WHILE THE CONTAINER STRIPPED THE PATH PARAMETER: `/tmp/name.jsp;a.html` PASSED THE STATIC-EXTENSION ALLOWLIST AND TOMCAT EXECUTED THE UPLOADED JSP (qcadoo MES plugin installer, GHSA-pphv-464f-g36f)
+
+**Source:** https://github.com/advisories/GHSA-pphv-464f-g36f and https://github.com/qcadoo/qcadoo/commit/7560ab3a013521d32888bd6e16eac9ec6dadd418 (qcadoo MES before 3.2.3, high 8.8) — read 2026-12-19.
+**Also known as:** matrix parameter extension bypass; `;a.html` filter evasion; Tomcat path-parameter JSP execution.
+**Mechanism.** Verbatim: "A signed-in user without an administrative role can upload a file containing JSP code and a plugin descriptor, which is kept under the web root in webapps/ROOT/tmp, then request it with a path parameter such as /tmp/name.jsp;a.html that ResourceFilter treats as an html resource, causing Tomcat to execute it as a JSP that also answers unauthenticated clients." The fix diff (ResourceFilter.java) switches from `getRequestURI()` to `getServletPath()+getPathInfo()` documented as "the decoded, normalized path the container uses to map the request (without context path and path parameters such as ";a.html")".
+**Detection signal.** Java servlet Filter deciding static-vs-dynamic on the string extension of `getRequestURI()`; an upload/plugin installer reachable by any authenticated user and storing under the web root; Tomcat accepting `;path` parameters.
+**Impact.** PR:L (any authenticated non-admin) → arbitrary file write inside web root → JSP execution as the app-server user, reachable unauthenticated → RCE.
+**Transferable test.** Upload a `.jsp` through the feature, then fetch `/x.jsp;a.html` (and `;x.css`, `;x.png`): if a 403/404 becomes 200 and code runs, filter and container disagree on the path. Also try `/x.php;a.css` and percent-encoded extensions.
+**Rule.** A filter that classifies a request by the raw URI extension must parse the same path the container maps (strip `;` path parameters, decode).
+**Why it is a new general method.** Two path parsers (custom filter vs servlet container) disagree on the extension; the container executes what the filter thought was static.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1208 - A REPORT-DESIGNER CONSOLE GATED ONLY BY A DEPLOYMENT FLAG SHIPPED `true` IN THE DEFAULT PROFILES: `/developReport/generate.html` COMPILED JASPER EXPRESSIONS (RCE) AND `/developReport/hql.html` TOOK RAW HQL (qcadoo MES, GHSA-r6gp-h343-4q53)
+
+**Source:** https://github.com/advisories/GHSA-r6gp-h343-4q53 (qcadoo MES before 3.2.3, high 8.8) — read 2026-12-19.
+**Also known as:** developer console behind a feature flag; JasperReports template-expression RCE; HQL console.
+**Mechanism.** Verbatim: "ReportDevelopmentController checks only the showReportDevelopment setting, which the package, tomcat and partner distribution profiles ship as true, and performs no role check. A signed-in user without an administrative role can send a POST request to /developReport/generate.html with a JasperReports template whose expressions the server compiles and runs, resulting in arbitrary code execution in the application server, or send an HQL query to /developReport/hql.html to read the user table including password hashes."
+**Detection signal.** `/developReport/`, `generate.html`, `hql.html`, report-designer/script-console endpoints in JS assets; `show<Feature>` config flags defaulting true in shipped profiles; endpoints accepting a template/expression/query body.
+**Impact.** PR:L (any signed-in non-admin) → template expression compile → RCE as app-server user; HQL → user table + password hashes.
+**Transferable test.** With the lowest-privilege session, hit every report/script/query console endpoint found in JS assets; post a minimal template whose expression calls a runtime method and look for a computed value; send a one-line query to any query console. Grep shipped config for feature flags defaulting true.
+**Rule.** A developer console gated by a deployment flag is gated by nothing — its default is the authorization.
+**Why it is a new general method.** Design-time expression compilation and raw query endpoints shipped enabled by default with only an "is the feature on" check stand in for role authorization.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1209 - THE SSRF GUARD PARSED THE RAW URL WITH `parse_url()` WHILE curl FETCHED `urldecode()`: `http://127.0.0.1:8099%2f@1.1.1.1/secret` PASSED AS HOST 1.1.1.1 AND CONNECTED TO LOOPBACK (IFM, GHSA-w5rm-rmhw-g8x2)
+
+**Source:** https://github.com/misterunknown/ifm/security/advisories/GHSA-w5rm-rmhw-g8x2 and https://github.com/advisories/GHSA-3q5w-cjmp-wc56 (IFM <= 4.1.2, fixed 4.2.0, high 8.6) — read 2026-12-19.
+**Also known as:** validator/fetcher decoding differential; `%2f@` authority switch; parse_url vs urldecode SSRF bypass; DNS-rebinding TOCTOU.
+**Mechanism.** Verbatim: "checkUrlSsrf() validates parse_url($url)['host'] against global-IP requirement; src/main.php:880 curl_setopt($ch, CURLOPT_URL, urldecode($d['url'])) — fetches a DIFFERENT decoded string. For input http://127.0.0.1:8099%2f@1.1.1.1/secret: parse_url sees host=1.1.1.1 (passes guard); after urldecode, authority becomes 127.0.0.1:8099 (curl connects there)." Plus "DNS-rebinding TOCTOU — checkUrlSsrf resolves DNS once, curl resolves again at fetch time." PoC: baseline rejected; bypass returns `{"status":"OK","message":"File uploaded."}` and the response is saved in the managed root.
+**Detection signal.** URL-fetch feature with a guard using parse_url/filter_var/regex while the HTTP client receives a transformed string (`urldecode`, `rawurldecode`, `html_entity_decode`); saved response/artifact readable afterwards; default auth off.
+**Impact.** PR:N with default config (`auth=0, remoteupload=1`) → non-blind read SSRF: cloud metadata IAM credentials, internal services, RFC1918/link-local, response downloadable.
+**Transferable test.** Get the refusal for `http://127.0.0.1:PORT/`, then mutate with `http://127.0.0.1:PORT%2f@1.1.1.1/`, `%40`, `%252f`, `%5c@`, `\`, `%09`; use your listener or the saved artifact to see the real host; also try DNS rebinding from a public-resolving hostname.
+**Rule.** The validator's string and the fetcher's string must be byte-identical, and the validated IP must be pinned for the request.
+**Why it is a new general method.** A percent-decode between validation and fetch lets a benign public host collapse into a loopback authority (`:port%2f@ip`).
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1210 - THE WAAP REQUEST-DECODING ENGINE DOES NOT DECODE SQL HEXADECIMAL LITERAL NOTATION, SO THE FILTERING ENGINE SEES THE PAYLOAD STILL ENCODED AND FORWARDS IT (UBIKA WAAP Gateway / Cloud Protector, CVE-2026-149359)
+
+**Source:** https://github.com/advisories/GHSA-q9q6-g5qg-j49g, https://nvd.nist.gov/vuln/detail/CVE-2026-149359, https://documentation.ubikasec.com/home/latest/advisory/2026/waap-hexadecimal-encoding-bypass.html (UBIKA WAAP Gateway 6.11.0–6.11.15, 6.16.0–6.16.4; engine shared with UBIKA Cloud Protector; 7.2) — read 2026-12-19.
+**Also known as:** WAF decoder representation gap; SQL hex-literal filter evasion; hex literal WAF bypass.
+**Mechanism.** Verbatim: "The request decoding engine of WAAP Gateway, applied before the filtering engine, does not decode content encoded using SQL hexadecimal literal notation. Attack payloads encoded this way therefore reach the filtering engine in encoded form, are not matched by its detection signatures, and are forwarded to the protected application. This applies to the SQL injection, PHP code injection and web shell upload payloads observed; once fully decoded, these payloads are correctly detected and blocked by the filtering engine... Exploitation only requires network access to a protected application; no authentication or user interaction is needed... The decoding engine is shared with UBIKA Cloud Protector." Shape (ours): express string literals/identifiers in the DB's hex literal syntax (MySQL `0x...`/`X'...'`, Postgres `decode(...,'hex')`/`E'\\x..'`, MSSQL `0x...`, Oracle `hextoraw('..')`).
+**Detection signal.** WAF whose docs mention a decoding engine; plain payload blocked but the same token in hex-literal syntax reaches the app (different status/body/time); SQLi only works after swapping quoted literals for numeric/hex expressions.
+**Impact.** PR:N (network access only) → SQLi / PHP code injection / web-shell upload delivered past the WAF; CNA recorded two customer applications compromised (link under analysis).
+**Transferable test.** Take the blocked payload, re-express its string literals in the target DB's hex-literal syntax (plus base64/unicode-escape equivalents), compare block vs pass by response differential; use benign probes on live targets (never a web shell).
+**Rule.** Encode the payload in a representation the backend understands but the WAF's decoder does not.
+**Why it is a new general method.** Middlebox decoding coverage is an allowlist of representations; the DB parser accepts more forms than the WAF decodes, creating a blind spot for every signature.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1211 - A READ-ONLY VIEWER CREATED A WORKSPACE VIA `POST /api/v1/workspaces/` (ONLY `@jwt_required()`), BECAME ITS OWNER, ADDED ADMINISTRATORS AS MEMBERS AND MINTED WORKSPACE API KEYS WITH SCOPE `*` OR `admin` (ServerKit, GHSA-cqg6-c7j6-pqh3)
+
+**Source:** https://github.com/advisories/GHSA-cqg6-c7j6-pqh3 (ServerKit before 1.7.114, high 7.1) — read 2026-12-19.
+**Also known as:** tenant-creation privilege escalation; unbounded API-key scope minting; viewer → owner → admin.
+**Mechanism.** Verbatim: "create_workspace() in backend/app/api/workspaces.py is protected only by @jwt_required() and performs no role check. An authenticated user with the read-only viewer role can send a POST request to /api/v1/workspaces/ to create a workspace and become its owner, then add arbitrary users, including administrators, as members and mint workspace API keys with arbitrary scopes such as * and admin, escalating beyond the permissions the viewer role grants."
+**Detection signal.** A create-organization/workspace/project/tenant endpoint guarded only by an authentication decorator; permission checks on list/update/delete but not create; a new container whose owner can invite higher-privileged users and mint API keys/PATs with a caller-supplied scope.
+**Impact.** PR:L (self-registered/invited viewer role) → workspace ownership, membership manipulation with admins, `*`/`admin`-scoped API key → full administrative API access.
+**Transferable test.** With the lowest-privilege role, POST every create-* route; inside the created resource, add an existing admin and mint every credential type requesting max scope; use the credential against privileged routes.
+**Rule.** Creating a tenant must be a privileged action when the tenant grants membership or key-minting; minted credential scope must be intersected with the creator's role.
+**Why it is a new general method.** Multi-tenant apps treat "creating your own container" as unprivileged, but container ownership lets you pull in higher-privileged users and mint arbitrarily-scoped keys.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1212 - A NAMESPACE-SCOPED `edit` USER COULD WRITE FORKLIFT CRs: A `Plan` MADE THE CONTROLLER APPEND A TARGET-SA TO A CLUSTER-SCOPED `ClusterRoleBinding` AND COPY CROSS-NAMESPACE CREDENTIALS; A `Conversion` MADE IT CREATE A POD WITH A CHOSEN IMAGE AND SERVICE ACCOUNT (MTV, GHSA-242h-x35f-28m9)
+
+**Source:** https://github.com/advisories/GHSA-242h-x35f-28m9 (Migration Toolkit for Virtualization, OLMv0 role aggregation, high 8.5) — read 2026-12-19.
+**Also known as:** CRD-driven controller privilege escalation; k8s operator confused deputy; OLMv0 role aggregation.
+**Mechanism.** Verbatim: "Via OLMv0 role aggregation, a namespace-scoped user with edit permissions can access MTV custom resources that the forklift controller and operator process with cluster-wide privileges. A user-controlled Plan can direct the controller to append a service account from a chosen target namespace to a cluster-scoped ClusterRoleBinding and to copy source-provider credentials from arbitrary namespaces into that namespace. A user-controlled Conversion results in pod creation with a user-chosen image, service account, and volume sources, including cross-namespace references, without authorization checks."
+**Detection signal.** Operator/controller with cluster-wide RBAC whose CRDs are writable at namespace scope by `edit`; CR spec fields naming a ServiceAccount, ClusterRoleBinding, image, namespace, secret/volumeSource; controllers that create pods/rolebindings or copy secrets.
+**Impact.** PR:L (namespace-scoped `edit`) → controller grants chosen SA cluster-scoped binding, copies cross-namespace provider creds, creates pod with chosen image+SA → cluster-wide permissions, credentials, arbitrary workloads.
+**Transferable test.** With namespace `edit`, list CRDs whose spec takes `serviceAccountName`, `image`, `namespace`, `secretRef`, `volume`; create one in your namespace pointing elsewhere; look for your pod, your SA's new bindings, or the copied secret. Rule: the controller's RBAC is the real privilege — test every field it consumes.
+**Rule.** Any field a cluster-privileged controller acts on is an argument to its privileges unless it checks the requester's rights in the target namespace.
+**Why it is a new general method.** Custom resources are an API to the controller's identity; holding namespace-scoped write on the CRD is holding cluster-scoped power when the controller does not authorize target namespace fields.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1213 - THE STAFF-ONLY GUARD AND THE CUSTOMER-AWARE REPOSITORY LOOKUP WERE ON THE SIBLING ACTION AND ON NEITHER `accept` NOR `reject`: A CUSTOMER TOKEN (WHICH HOLDS `orders:*`) ACTED ON ANY ORDER ID AND GOT THE FULL ORDER DOCUMENT BACK (TastyIgniter Orders API, GHSA-52qg-2j4r-hq69 / GHSA-g46q-9f2c-fh48)
+
+**Source:** https://github.com/advisories/GHSA-52qg-2j4r-hq69 and https://github.com/tastyigniter/TastyIgniter/security/advisories/GHSA-g46q-9f2c-fh48 (ti-ext-api <= 4.6.0, fixed 4.6.1, high 7.6) — read 2026-12-19.
+**Also known as:** hand-registered action route omits the sibling guard; raw ORM find bypasses customer-aware scope; BOLA on custom REST actions.
+**Mechanism.** Verbatim: "Both actions load the order via Order::query()->find($orderId) — the raw model, bypassing the customer-aware repository scope — and neither carries the staff-only guard that the sibling action updateStatus() has. A customer legitimately holds the orders:* ability, which is the only gate these hand-registered routes enforce for a customer." Routes `POST {prefix}/orders/{orderId}/accept` and `/reject`; `updateStatus` has `throw_if(... isForCustomer(), AccessDeniedHttpException)` + `app(OrderRepository::class)->find($orderId)`.
+**Detection signal.** A controller with several actions where one carries an actor-type guard + scoped repository and siblings do not; routes hand-registered outside the framework's per-action authorization map; customer tokens carrying a wildcard ability matching the resource gate; `Model::query()->find($id)` beside `Repository::find($id)`.
+**Impact.** PR:L (any customer API token) → accept/reject arbitrary orders (status manipulation, cancel) and full target order document in the accept response → horizontal BOLA write+read.
+**Transferable test.** For each resource's custom actions (accept, reject, cancel, approve, refund, archive, transfer), invoke as a customer token against another user's id and diff the guards against the protected sibling; grep `::query()->find(` next to scoped repository calls.
+**Rule.** Every hand-registered action needs the same actor guard AND the same scoped lookup as the resource's standard actions.
+**Why it is a new general method.** Framework authorization maps cover resource routes, not hand-registered custom action routes; the omitted sibling guard plus raw model find turns a wildcard ability into cross-account write.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1214 - THE LUA OUTPUT ENCODER WROTE `!!int`/`!!bool`/`!!float` TAGGED SCALARS UNQUOTED INTO GENERATED LUA SOURCE: A DOCUMENT CONVERTED WITH `yq -o=lua` INJECTED `os.execute` INTO ANY LUA PROCESS THAT LOADED THE OUTPUT (yq, GHSA-3mpw-h3f3-c3rv)
+
+**Source:** https://github.com/advisories/GHSA-3mpw-h3f3-c3rv and https://github.com/mikefarah/yq/pull/3045 (yq 4.35.1–4.55.1, PR merged 2026-12-16, high 7.8) — read 2026-12-19.
+**Also known as:** serializer type-tag trust; codegen injection via tagged scalar; `yq -o=lua` RCE.
+**Mechanism.** Verbatim: "contains a code injection vulnerability in the Lua output encoder that writes !!int, !!bool or !!float tagged scalar values unquoted into generated Lua source. Attackers controlling input documents converted with yq -o=lua can supply tagged scalars containing Lua expressions like os.execute to run code in any Lua process loading the output." Fix (PR): "Rejects invalid boolean and numeric scalars by default and sanitises comments. Adds `--security-allow-unsafe-lua-scalars` to restore previous behaviour for trusted input."
+**Detection signal.** Data-to-code converters/serializers (yq `-o=lua`, template/JSON-to-source generators) whose encoder skips quoting for numbers/booleans; input scalars carrying explicit type tags (YAML `!!int`, `!!bool`, `!!float`) or unsanitized comments; generated files later executed by a consumer.
+**Impact.** PR:L (attacker influences a document converted to Lua) → unquoted code expression in generated `.lua` → code execution in any Lua process that loads it (consumer-side supply chain).
+**Transferable test.** Feed a converter a scalar with a numeric/boolean tag but a non-numeric value (`a: !!int "os.execute('id')"`, `b: !!bool "1; os.execute('id')"`); inspect the emitted source — unquoted value = tag trust. Test comment injection too.
+**Rule.** Type tags in input are data — never a reason to skip quoting when generating source.
+**Why it is a new general method.** A code-emitting encoder trusted the input document's declared type tag to bypass quoting, making data-to-code conversion a code-injection sink.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1215 - A BACKUP-RESTORED `local_revision` BECAME A `git log` OPTION: `--output=<path>` OVERWROTE WEBLATE'S DETERMINISTIC SSH WRAPPER SCRIPT, WHICH THE REPOSITORY API THEN EXECUTED (Weblate #4145567, Critical 9.9)
+
+**Source:** https://hackerone.com/reports/4145567 (Weblate, disclosed 2026-12-19, reported 2026-10-25, reporter mask0ff, CVSS 9.9) — read 2026-12-19.
+**Also known as:** backup-archive revision injection; git `--output=` into the app's own ssh wrapper; restore-then-execute chain.
+**Mechanism.** Verbatim: "An authenticated user who can add a project to a workspace can upload a project backup whose `local_revision` value begins with a Git option such as `--output=<path>`. Weblate restores this value without revision validation and later appends it directly to `git log`... On the stock Docker layout, the generated executable SSH wrapper has a deterministic public path. A crafted commit makes the redirected `git log --format=fuller` output a valid shell script... overwrite the wrapper by viewing the component, and invoke it through Weblate's repository API." Flow: `POST /create-project-import/` (upload) → `POST /create-project-import/` (restore) → `GET /projects/backup-rce/test/` (overwrite wrapper) → `POST /api/components/backup-rce/test/repository/ operation=pull` (exec).
+**Detection signal.** Import/restore features that read a VCS ref out of a user-supplied archive and only check "the revision exists"; refs appended to `git log`/`git archive`/`git show` argv; an app-generated executable helper at a deterministic path (ssh wrapper, hook, `core.sshCommand` shim); repository API ops that invoke it; git argv with no `--` separator.
+**Impact.** PR:L (workspace project-creator, not superuser, no global `project.add`) → revision `--output=<wrapper>` → git writes attacker commit text over the wrapper → `operation=pull` executes it → RCE as the Weblate service user, no second user interaction.
+**Transferable test.** Restore a backup with the revision set to a flag shape (`--output=/tmp/x`, `--version`) and watch for a created file; then aim `--output=` at the deterministic script the app itself runs and trigger the app's repo operation. Validate refs with `git rev-parse --verify` + leading-dash rejection.
+**Rule.** A ref restored from an archive is attacker data; never let it reach argv, and never let an argv-injectable ref write to a path the app executes.
+**Why it is a new general method.** Backup-archive import is a trust boundary that re-introduces argv injection, and the sink is the application's own generated wrapper script — turning an arbitrary-write primitive into code execution through the app's normal repository operation.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1216 - FIRST ID AUTHORIZES, SECOND ID SELECTS: `mcp.php?mode=topic_view&p=<own-forum-post>&t=<restricted-topic>` READ A FORUM THE MODERATOR CANNOT ACCESS (phpBB #3909099, High 8.3)
+
+**Source:** https://hackerone.com/reports/3909099 (phpBB, disclosed 2026-12-19, reporter a7mmr, CVSS 8.3; phpBB 4.0.0-a3-dev) — read 2026-12-19.
+**Also known as:** dual-parameter authorization context confusion; parent-id check / child-id read.
+**Mechanism.** Verbatim: "`mcp.php` resolves the authorization context (`$forum_id`) from an arbitrary post ID (`p`), while the downstream handler (`mcp_topic.php`) re-queries and displays topic content based strictly on an unvalidated target topic ID (`t`)." `mcp.php` sets `$forum_id` from the post row (checks `m_` + `f_read` pass), then `mcp_topic.php` re-reads `$request->variable('t', 0)` and renders it "without verifying `$topic_info['forum_id'] == $forum_id`". Exploit: `GET /mcp.php?i=main&mode=topic_view&p=3&t=2` → 200 with the restricted topic body while `viewtopic.php?t=2` returns 403.
+**Detection signal.** Two object ids in one request where one drives the permission lookup and the other drives the fetch; handlers re-reading `t`/`id` from the raw request after the parent framed the check; 403 on the direct object URL but 200 on the container URL with a foreign id; fix adds a second `acl_get(..., $topic_info['forum_id'])` after the fetch.
+**Impact.** PR:L (local moderator in one public forum) → `p` satisfies both top-level checks → `t` loads a restricted topic → full post bodies, titles, attachments of a forum with no read right.
+**Transferable test.** For every container page/API (`mode=`, `action=`, `view=`), find the two ids and swap the one not used by the permission lookup. Re-assert authorization on the object finally loaded.
+**Rule.** Never authorize on one object and read another; when a request carries two ids, the second id needs the same check.
+**Why it is a new general method.** The panel's own top-level ACL checks both pass because they are evaluated against a different object than the one displayed — a straight context confusion, reproducible wherever a container endpoint accepts a child id.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1217 - `{"url":"root/delResFile","data":"x;id>..."}`: AN UNAUTHENTICATED RELAY SPLIT THE JSON `url` ON `/` INTO CLASS + METHOD AND CALLED IT BY REFLECTION; `delResFile()` `exec()`s `rm /link/res/<data>` AS ROOT (LinkPi ENC1, critical 9.8)
+
+**Source:** https://blog.quarkslab.com/linkpi-enc1-youre-live-as-root.html (2026-12-17) and https://github.com/advisories/GHSA-5jhq-r6px-j4c2 / https://github.com/advisories/GHSA-h544-6c7q-59r7 (CVE-2026-155911 / 155912) — read 2026-12-19.
+**Also known as:** reflection dispatch over a JSON `url`; single-endpoint `{url,data}` relay; missing session include.
+**Mechanism.** Verbatim: "The JSON `url` parameter is split on `/`. All segments except the last one form a class name under the `Link\Ctx\` namespace, the last segment is the method name. The class is instantiated through `ReflectionClass`, and the method is called with the JSON `data` parameter as its only argument. There is no `session_start()`, no include of session.php, and no allowlist of methods." Sink: `Root::delResFile($param)` runs `exec('rm /link/res/' . $param)`. Request: `POST /link/relay.php` JSON `{"url":"root/delResFile","data":"x;id>/link/config/rce.txt;"}` → `GET /config/rce.txt` (nginx serves `/link/config/` unauthenticated) → `uid=0(root)`. Second pre-auth endpoint: `POST /link/upgrade.php` `{"action":"update","chip":"x","type":"x","name":"x ; id > /link/config/rce.txt;#"}` → `wget` via `exec()`. Audit method: every page includes `/link/session.php`; the files that do not are the unauthenticated surface.
+**Detection signal.** One front-end endpoint taking `{url, data}` and dispatching by name (`ReflectionClass`, `call_user_func_array`, `$obj->$method()`); a `ctx/` directory of classes with `exec()`; PHP pages missing the session include their siblings carry; `exec`/`system` concatenating a request parameter; unauth config/output directory (blind-injection exfil channel).
+**Impact.** PR:N (network access, no credentials) → `relay.php` no session include + no allowlist → `url`+`data` reflection dispatch + shell concat → root RCE in one HTTP request (telnetd payload gives an interactive root shell).
+**Transferable test.** Diff which pages do NOT include the auth bootstrap; POST `{"url":"<controller>/<method>","data":"x;id>..."}` to any relay-style single endpoint. Allowlist method names and require the session include.
+**Rule.** A UI whose whole surface is a `{url,data}` dispatcher is a reflection-callable method table until names are allowlisted — and one page missing the session include is the whole auth.
+**Why it is a new general method.** Framework-free dynamic dispatch (class name + method name from JSON, no allowlist) plus the "which file omits the auth include" audit as the discovery step.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1218 - THE ADMIN SPA'S `X-MS-Structure` + JSON `Accept` BRANCH RETURNED THE SERIALIZED PAGE STRUCTURE BEFORE THE RESOURCE POLICY RAN (MoonShine, GHSA-phq3-6pv8-m9hc, high 6.5)
+
+**Source:** https://github.com/advisories/GHSA-phq3-6pv8-m9hc and https://github.com/moonshine-software/moonshine/commit/426fda69402130f1eab8843aa5d72ea14e06ac39 — read 2026-12-19.
+**Also known as:** alternate-representation policy bypass; structure-mode JSON returning denied records.
+**Mechanism.** Verbatim: "MoonShine ... contains a missing authorization vulnerability in PageController that lets authenticated admin users bypass resource policies. Attackers can send requests with the X-MS-Structure header and a JSON Accept header to read denied resources' records and component state from serialized page structures." Patch adds one line inside `if ($request->wantsJson() && $request->hasHeader('X-MS-Structure'))`: `$this->authorizeResourcePage($crudRequest);` before `structureResponse()`.
+**Detection signal.** SPA admin panels serving HTML and serialized JSON for the same page; a header meaning "render structure/state"; an authorize/policy call absent inside the JSON branch; a fix that inserts an authorize call into exactly that branch.
+**Impact.** PR:L (any authenticated admin role) → same page with JSON Accept + structure header → records and component state of policy-denied resources.
+**Transferable test.** Replay every denied admin page with `Accept: application/json` plus each custom `X-*`/`X-Requested-With` header seen on an allowed XHR; compare record counts.
+**Rule.** Each representation of a page needs its own authorization call — the SPA serialization branch is a separate route.
+**Why it is a new general method.** A custom header selects a fast-path serialization that predates the policy check; the bypass is invisible in the HTML path.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1219 - `crud.store` RAN `updateOrCreate()` OVER `getItemOrInstance()`: POSTING `resourceItem=<existing id>` UPDATED THAT ROW INSTEAD OF CREATING ONE (MoonShine, same fix commit)
+
+**Source:** https://github.com/moonshine-software/moonshine/commit/426fda69402130f1eab8843aa5d72ea14e06ac39 (`StoreFormRequest::prepareForValidation()` → `setItemID(false)->setItem(null)`; test "creates a new item on store even when an identifier is supplied") — read 2026-12-19.
+**Also known as:** create endpoint upsert by client-supplied id; store-as-update.
+**Mechanism.** Before: `$item = $resource->getItemOrInstance();` on the store path; `resourceItem` in body or query picks the existing record. After: `$request instanceof StoreFormRequest ? $resource->getDataInstance() : ...` plus the identifier nulled in `prepareForValidation()`. The new test posts to `crud.store` with `['resourceItem' => $item->getKey()]` in query and body, asserting the existing item is unchanged and the count incremented.
+**Detection signal.** Create handlers built on `updateOrCreate`/`firstOrNew`; identifiers accepted in the body or query of a create endpoint (`resourceItem`, `id`, `uuid`, `pk`); hidden id fields in create forms; fix-commit tests asserting a supplied identifier is ignored.
+**Impact.** PR:L (create-only role on the resource) → `POST .../crud/store` with `resourceItem=<victim id>` → arbitrary existing row overwritten without update authorization.
+**Transferable test.** Add the primary key to body and query on every create endpoint and see whether a new row appears or the named row changes.
+**Rule.** A store handler must null the identifier before `updateOrCreate` — creating must never be a way to update.
+**Why it is a new general method.** "Create" permission becomes "update anything" through an ORM upsert that honours a caller-supplied key; the permission model never sees an update.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1220 - EXPORT HANDLER CHECKED `data.export` + ROW OWNERSHIP BUT NOT `canReadTable()`: FULL `posts`/`pages`/`components`/`layouts` SYSTEM TABLES SERVED TO A ROLE DENIED `data.system.tables.read` (Instatic, GHSA-v7jf-j73f-9qrg)
+
+**Source:** https://github.com/CoreBunch/Instatic/security/advisories/GHSA-5546-chcf-56r7 (fixed in 1.0.0; `server/handlers/cms/export.ts#L202-L221`) — read 2026-12-19.
+**Also known as:** export-path capability gap; second read surface missing the per-table predicate.
+**Mechanism.** Verbatim: "handleExportRoute() ... checks only the data.export capability and row ownership and loads every data table without applying the canReadTable() system-table check that the data-row API and the AI/MCP read tools enforce ... can send a request to /admin/api/cms/export and receive the contents of the posts, pages, components and layouts system tables, including other authors' unpublished drafts, per-entry access rules, SEO data and author user IDs."
+**Detection signal.** Export/backup/bundle/download handlers that skip the predicate used by the normal read API; feature-level capability names (`data.export`) instead of object predicates; the same table reachable through several surfaces (REST, MCP/AI, export, bulk) — diff which check each applies; a system-table exclusion present in one path only.
+**Impact.** PR:L (role with `content.edit.any` + `data.export`) → `/admin/api/cms/export` → other authors' drafts, per-entry access rules, SEO data, author ids the row API denies.
+**Transferable test.** Enumerate every surface that reads a protected table and call each as the lowest role holding the feature capability; diff the records.
+**Rule.** Every read surface for a table must call the same `canRead…()` predicate as the primary API.
+**Why it is a new general method.** The failure is a re-implemented check in the newest read path (export) that kept the cheap capability test and dropped the object predicate.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1221 - `validate_admin_api_key()` CALLED WITH NO PERMISSION ARGUMENT FELL BACK TO `view_admin_dashboard`: A DASHBOARD-ONLY USER DOWNLOADED THE WHOLE STUDY (Potato, GHSA-mjf7-r346-wfqc, high 6.5)
+
+**Source:** https://github.com/advisories/GHSA-mjf7-r346-wfqc and https://github.com/davidjurgens/potato/security/advisories/GHSA-ch53-jrc5-mf64 (CVE-2026-155906, fixed 2.16.0) — read 2026-12-19.
+**Also known as:** default-permission authorizer; missing-argument permission fallback.
+**Mechanism.** Verbatim: "admin data export routes that call validate_admin_api_key() without a permission argument, falling back to view_admin_dashboard. Authenticated users with only dashboard viewing rights can query /admin/api/data/archive, /admin/api/data/manifest, and /admin/api/export to download all study and annotation data."
+**Detection signal.** Authorizer signature with a default permission (`validate_admin_api_key(permission='view_...')`); call sites with fewer args than the declaration; bulk routes (`export`, `archive`, `manifest`, `backup`, `download`) calling the authorizer bare while per-record routes pass a specific permission.
+**Impact.** PR:L (dashboard-view account) → `GET /admin/api/data/archive` → full study + annotation export.
+**Transferable test.** Grep for the default parameter and for call sites missing the permission argument; call those routes with the lowest role satisfying the default.
+**Rule.** A permission default inside an authorizer is fail-open — make `permission` a required argument.
+**Why it is a new general method.** The bug lives in the arity of the call, not in any route's logic: an omitted argument silently selects the weakest permission.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1222 - AN AUDIT-LOG VIEWER IS A SECOND READ PATH FOR EVERY MODULE: `LA_logs`-ONLY ROLES READ SERIALISED EMPLOYEE/CUSTOMER/USER RECORDS FROM MODULES THEY CANNOT OPEN (LaraAdmin, GHSA-cj7h-44v2-wcrp)
+
+**Source:** https://github.com/advisories/GHSA-cj7h-44v2-wcrp (CVE-2026-155913, LaraAdmin <= 1.13.1) — read 2026-12-19.
+**Also known as:** log-detail cross-module read; audit snapshot leak.
+**Mechanism.** Verbatim: "missing authorization vulnerability in LALogsController that exposes la_logs.content without checking access to each log entry's module. Authenticated admin users with only LA_logs view access can query the index and get_lalog_details endpoints to read full employee, customer and user records serialized into logs."
+**Detection signal.** Log/audit/history tables storing serialized objects (`content`, `payload`, `changes`, before/after JSON) plus `module`/`table`/`model`; a viewer whose check is on "can view logs" only; detail endpoints (`get_*_details`) returning the whole serialized row.
+**Impact.** PR:L (LA_logs view only) → log index + detail action → full records of denied modules (employees, customers, users).
+**Transferable test.** As the lowest role that can open the audit log, pick entries whose module you are denied and call each detail endpoint; inspect the serialized payload.
+**Rule.** An audit-log viewer must re-apply the per-module read predicate to each log entry.
+**Why it is a new general method.** The audit log is a second, forgotten read surface carrying full objects from every module; granting "view logs" effectively grants read on all of them.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1223 - AN ACL FILTER THAT TREATS UNMAPPED RESOURCES AS UNPROTECTED: LOW-PRIVILEGED USER REACHED REST ADMIN OPERATIONS (Dogtag PKI TPS, GHSA-6mv8-g99j-x35p)
+
+**Source:** https://github.com/advisories/GHSA-6mv8-g99j-x35p and https://bugzilla.redhat.com/show_bug.cgi?id=2603184 (CVE-2026-155799) — read 2026-12-19.
+**Also known as:** path→ACL map fail-open; unlisted resource = unprotected.
+**Mechanism.** Verbatim: "The REST Application Programming Interface (API) Access Control List (ACL) filter treats unmapped resources as unprotected, granting access without proper authorization. An authenticated user with low-privileged permissions can exploit this vulnerability to perform restricted administrative tasks, such as enabling or disabling security profiles, authenticators, and profile mappings."
+**Detection signal.** A filter/interceptor resolving a mapping by path and returning on miss (`acl = map.get(path); if (acl == null) return;`); REST paths present in docs/OpenAPI but absent from the ACL config; newly added resources; errors distinguishing "no ACL" from "denied".
+**Impact.** PR:L (low-privileged authenticated user) → unmapped TPS REST resource → restricted admin tasks accepted → escalation inside the PKI.
+**Transferable test.** Enumerate paths from the API descriptor and diff against the ACL config; call the uncovered ones with the lowest account and look for 200 instead of 403.
+**Rule.** An ACL map must default-deny on an unmapped path — fail-open lookups turn "not listed" into "not protected".
+**Why it is a new general method.** The authorization object is a path-keyed map; the default on a miss is "allow", so every endpoint nobody remembered to register is open to any authenticated user.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1224 - RICH-TEXT VIDEO BLOT WROTE ITS VALUE INTO AN `href` WITHOUT ESCAPING: EARLY ATTRIBUTE CLOSE BECOMES MARKUP, AND THE COMPONENT PARSES THE EXPORTED HTML INTO LIVE DOM — STORED XSS FOR READ-ONLY VIEWERS (Vaadin RTE, GHSA-25pm-c39m-65gr)
+
+**Source:** https://github.com/vaadin/web-components/security/advisories/GHSA-25pm-c39m-65gr (CVE-2026-120350; `@vaadin/rich-text-editor` fixed 25.2.17 / 25.3.5; bundles Quill 2.0.3) — read 2026-12-19.
+**Also known as:** delta-vs-HTML dual persistence; video-blot href attribute breakout.
+**Mechanism.** Verbatim: "The editor bundles Quill 2.0.3, whose video blot writes its value into a link without escaping it. A value crafted to close the `href` attribute early carries arbitrary markup into the exported HTML, and the component then parses that HTML into a live element... The editor's paste handling converts it, the delta is saved, and the script runs for any user who later opens the page, including when the editor is read only... Only content persisted through `asDelta()` is affected. The default HTML value ... is sanitized on the server against a safelist that permits no iframe."
+**Detection signal.** Editors bundling Quill/TipTap/Slate with paste handling and a delta/JSON persistence path; exported HTML parsed into live DOM (`unsafeSVG`, `unsafeHTML`, `innerHTML`); server sanitizers on one encoding (HTML) but not the other (delta); embed blots concatenating a value into an attribute; fix inside the editor package.
+**Impact.** PR:L (author/commenter who can edit content others read) → embed value closing `href` → delta persisted and re-rendered → stored XSS in every reader's session, including read-only views.
+**Transferable test.** Insert a video/iframe/mention whose value contains `" onerror="alert(1)` (early attribute close), persist BOTH formats, view as a read-only user.
+**Rule.** Sanitize every persisted representation of rich text, not just the HTML one — the delta is re-rendered client-side.
+**Why it is a new general method.** Two encodings of the same content exist (HTML sanitized, delta trusted); the sanitizer covers only the path nobody renders live.
+**Reproduced by us:** no — UNVERIFIED.
+
+### §17.1225 - AN UNAUTHENTICATED WEBSOCKET IN A BROWSER TERMINAL EMULATOR PROXIES RAW TCP TO ANY HOST THE SERVER CAN REACH (Rocket RTE Web, GHSA-7f87-jqv5-ph3f, CVSS 7.2)
+
+**Source:** https://github.com/advisories/GHSA-7f87-jqv5-ph3f (CVE-2026-155261; RTE Web 10.1.4 and 10.2.0) — read 2026-12-19.
+**Also known as:** WebSocket terminal gateway as a TCP dialer; unauth ws→tcp SSRF.
+**Mechanism.** Verbatim: "Rocket Terminal Emulator Web Edition (RTE Web) versions 10.1.4 and 10.2.0 allow a remote, unauthenticated attacker to make WebSocket TCP connections to any addresses accessible by a vulnerable RTE Web application. An attacker could enumerate and make TCP connections to otherwise unreachable networks and hosts."
+**Detection signal.** WebSocket/HTTP endpoints with terminal/console/vnc/rdp/ssh/telnet/gateway/proxy semantics accepting host+port in the first frame; ws handshake succeeding without a cookie; `?host=`/`?port=`/`?target=` on a ws route; connect-time differences revealing open vs closed ports; errors echoing the dialed address.
+**Impact.** PR:N (network access, no credentials) → ws handshake without auth → caller-supplied host/port dialed → internal host enumeration and TCP reach (pivot; cloud metadata if reachable).
+**Transferable test.** Collect every `ws(s)://` route from the JS bundle; connect without cookies and name `127.0.0.1:<open>` then a closed port; a banner or distinct error confirms the dialer.
+**Rule.** A terminal/console gateway's TCP dialer is an SSRF sink — check whether the WebSocket authenticates before the dial.
+**Why it is a new general method.** The server-side TCP dialer that makes a browser terminal work is itself an unauthenticated SSRF/pivot primitive, reachable before the terminal protocol's own auth.
+**Reproduced by us:** no — UNVERIFIED.
