@@ -675,7 +675,7 @@ PY
       ooburl="http://127.0.0.1:${PROBE_OOB_PORT:-18931}"
       if ! curl -sf -m 3 "$ooburl/health" >/dev/null 2>&1; then
         nohup python3 "$HA/oob_collector.py" --port "${PROBE_OOB_PORT:-18931}" \
-          --log "$LOOPD/oob-hits.jsonl" >>"$LOG" 2>&1 &
+          --log "$LOOPD/oob-hits.jsonl" >>"$LOG" 2>&1 9>&- &
         sleep 1
         log "   OOB collector started on $ooburl (self-hosted, loopback)"
       fi
@@ -702,9 +702,10 @@ PY
   fi
 
   # R03 technology fingerprint — failure is VISIBLE (no silent || true)
-  local fp_rc=0 fpn=0
+  local fp_rc=0 fpn=0 fp_url="$TARGET"
+  case "$fp_url" in http://*|https://*) ;; *) fp_url="https://$fp_url" ;; esac
   attempted=$((attempted+1))
-  timeout 180 python3 "$HA/tech_fingerprint.py" --url "http://$TARGET/" --no-path-probe \
+  timeout 180 python3 "$HA/tech_fingerprint.py" --url "$fp_url/" --no-path-probe \
     --out "$pdb/fingerprint.json" >>"$LOG" 2>&1 || fp_rc=$?
   if [ "$fp_rc" -ne 0 ] || [ ! -s "$pdb/fingerprint.json" ] || ! python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert isinstance(d,dict) and isinstance(d.get('components',[]),list)" "$pdb/fingerprint.json" >/dev/null 2>&1; then
     failed=$((failed+1)); fails="${fails}fingerprint_rc_${fp_rc}_or_bad_output "

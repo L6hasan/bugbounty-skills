@@ -85,6 +85,7 @@ resolve_scope(){
     malt) echo "/root/scope/malt-in-scope.txt" ;;
     riot|tryriot) echo "/root/scope/riot-in-scope.txt" ;;
     vwfs) echo "/root/scope/vwfs-in-scope.txt" ;;
+    clavister) echo "/root/scope/clavister-in-scope.txt" ;;
     *)      for f in /root/scope/*.txt; do
               if grep -qi "$TARGET" "$f" 2>/dev/null; then echo "$f"; return 0; fi
             done
