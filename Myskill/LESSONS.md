@@ -868,3 +868,14 @@ delete past entries. New entries go at the bottom.
   "exhausted" while whole method-surfaces were never driven.
 - Class: coverage / measurement hygiene (not a vuln class) → skill: `bug-bounty-methodology`
   `references/api-surface-recon.md` §3c-bis, playbook `V-36`, ledger `§INTAKE-2026-11-28/13`.
+
+## 2026-12-24 — ARAG SE ITALY (blackbox recon, own pass)
+- Lesson: ARAG "Document Center" (global legal-doc SPA) loads per-host config as a webpack chunk at
+  /js/<chunkid>.<hash>.js — chunk ids/hashes recoverable from the app.js `.u=` hash map and the
+  `./<host>.json:[<id>,[<id>]]` chunk table. The config leaks the full OIDC client config (tenant,
+  client_id, policy, nonce, scope, response_type) — including a stale DEV tenant (aragsedev) still
+  referenced in prod config while the live authorize 302s to the prod tenant (aragitaliahiprod).
+- Class: recon -> info-disclosure (chain material, not standalone) -> skill: recon/bugbounty-hunter
+- Change: add "webpack chunk-hash table + .u= map => per-tenant config JSON" as a config-leak path.
+- Repeat signal: multi-tenant SPAs that bundle per-tenant config as JSON chunks expose OIDC/Azure B2C
+  config (client_id/tenant/policy) without auth — always reconstruct the chunk URL from the .u map.
